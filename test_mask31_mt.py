@@ -258,6 +258,7 @@ def _make_bot(tg=None, client=None):
     b._save_state = lambda: None
     b._margin_ok = lambda *a, **k: True
     b.atr_gate_cfg = dict(GATE_OFF)   # §123 — see GATE_OFF above
+    b._atr_gate_cache = {}
     return b
 
 
@@ -2063,6 +2064,23 @@ def test_atr_gate():
     check("a deferred pair is NOT latched (so repair can retry)",
           b._day_setup_skipped == {}, str(b._day_setup_skipped))
     check("a deferred pair places nothing yet", b.client.placed == [])
+
+    # -- the per-day cache: one deep fetch per pair per day -----------------
+    b, _s, _t = _gate_bot(_force_last_broker_day(_gate_df(60), 5.0))
+    for _ in range(4):
+        b._atr_gate("XAUUSD")
+    _fetches = [c for c in b.client.calls if c[0] == "get_candles_ml"]
+    check("candles are fetched once per pair per broker day",
+          len(_fetches) == 1, str(len(_fetches)))
+    check("the gate asks for the deep history, not the 2000-bar level fetch",
+          _fetches and _fetches[0][3] == bot.ATR_GATE_CANDLES, str(_fetches[:1]))
+    b, series, today = _gate_bot(_gate_df(60))
+    b._broker_day = lambda: date.fromisoformat(today) + timedelta(days=1)
+    for _ in range(4):
+        b._atr_gate("XAUUSD")
+    _fetches = [c for c in b.client.calls if c[0] == "get_candles_ml"]
+    check("a deferred day is NOT re-fetched every loop (60s TTL)",
+          len(_fetches) == 1, str(len(_fetches)))
 
     # -- wiring: both slots gated, on every placement path -------------------
     pdo = inspect.getsource(bot.XJNBot._place_day_orders)
