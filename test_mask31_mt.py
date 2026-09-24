@@ -2185,6 +2185,99 @@ def test_atr_gate_defers_at_rollover_then_places():
         bot.utc_now = real_utc_now
 
 
+# ===========================================================================
+# §124  CREDENTIAL WIRING — a configured deployment must be able to START
+# ===========================================================================
+# mt_credentials ships EMPTY (§120 TACTICS MODE), so the environment is the only
+# credential source. MTAdapter validates its ARGUMENTS (not os.environ) and
+# raises before it authenticates, so the bot must resolve the MATCHTRADER_*
+# variables itself. It used to hand over the (now empty) baked defaults instead,
+# which made the bot crash at start-up on a FULLY CONFIGURED Railway service:
+#   RuntimeError: MTAdapter: credentials missing (MATCHTRADER_EMAIL, ...)
+
+_CRED_KEYS = ["MATCHTRADER_EMAIL", "MATCHTRADER_PASSWORD",
+              "MATCHTRADER_ACCOUNT_ID", "MATCHTRADER_BROKER_ID"]
+
+
+def test_credential_wiring():
+    import mt_credentials
+    saved = {k: os.environ.get(k) for k in _CRED_KEYS}
+    saved_defaults = dict(mt_credentials.DEFAULTS)
+    try:
+        for k in _CRED_KEYS:
+            os.environ.pop(k, None)
+        mt_credentials.DEFAULTS.update({"email": "", "password": "",
+                                        "account_id": "", "broker_id": ""})
+
+        # (a) NOTHING configured, nothing baked -> still fail CLOSED.
+        args = bot._mt_credential_args()
+        check("no env + no baked creds -> empty credential args",
+              not any(str(v or "").strip() for v in args.values()), str(args))
+        unconfigured = ""
+        try:
+            mt_adapter.MTAdapter(**args)
+        except RuntimeError as exc:
+            unconfigured = str(exc)
+        check("fail-closed: an unconfigured bot still refuses to start",
+              "MATCHTRADER_EMAIL" in unconfigured
+              and "MATCHTRADER_ACCOUNT_ID" in unconfigured, unconfigured)
+
+        # (b) THE DEPLOYMENT CASE: every Railway variable set, nothing baked.
+        os.environ.update({"MATCHTRADER_EMAIL": "trader@example.com",
+                           "MATCHTRADER_PASSWORD": "pw",
+                           "MATCHTRADER_ACCOUNT_ID": "2061288",
+                           "MATCHTRADER_BROKER_ID": "1"})
+        args = bot._mt_credential_args()
+        check("env supplies every credential",
+              (args["user"], args["password"], args["account_id"], args["broker_id"])
+              == ("trader@example.com", "pw", "2061288", "1"), str(args))
+        adapter = None
+        try:
+            adapter = mt_adapter.MTAdapter(**args)
+        except RuntimeError as exc:                     # the deployed regression
+            adapter = f"RAISED: {exc}"
+        check("a fully configured deployment constructs the adapter (no raise)",
+              isinstance(adapter, mt_adapter.MTAdapter), str(adapter))
+        check("env credentials reach the MT client",
+              isinstance(adapter, mt_adapter.MTAdapter)
+              and adapter._mt.email == "trader@example.com"
+              and adapter._mt.password == "pw"
+              and adapter._mt.account_id == "2061288"
+              and adapter._mt.broker_id == "1",
+              getattr(getattr(adapter, "_mt", None), "email", None))
+
+        # (c) Precedence: env WINS over a baked value; a blank env var FALLS BACK.
+        mt_credentials.DEFAULTS.update({"email": "baked@example.com",
+                                        "password": "bakedpw",
+                                        "account_id": "999", "broker_id": "2"})
+        check("env wins over a baked default",
+              (bot._mt_credential_args()["user"],
+               bot._mt_credential_args()["account_id"]) == ("trader@example.com", "2061288"),
+              str(bot._mt_credential_args()))
+        os.environ["MATCHTRADER_EMAIL"] = ""
+        check("a blank env var falls back to the baked default",
+              bot._mt_credential_args()["user"] == "baked@example.com",
+              bot._mt_credential_args()["user"])
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        mt_credentials.DEFAULTS.clear()
+        mt_credentials.DEFAULTS.update(saved_defaults)
+
+
+def test_credential_resolver_is_wired_into_init():
+    """Source guard on the exact regression: __init__ routed the baked (empty)
+    defaults into MTAdapter instead of resolving the environment first."""
+    src = inspect.getsource(bot.XJNBot.__init__)
+    check("__init__ builds its client from the env-first credential resolver",
+          "**_mt_credential_args()" in src, src[:300])
+    check("__init__ no longer hands the baked defaults to MTAdapter",
+          '_MT_DEFAULTS.get("email")' not in src, "")
+
+
 def run_all():
     test_constants()
     test_prior_day_levels()
@@ -2215,6 +2308,8 @@ def run_all():
     test_restart_day_ownership()
     test_atr_gate()
     test_atr_gate_defers_at_rollover_then_places()
+    test_credential_wiring()
+    test_credential_resolver_is_wired_into_init()
     print(f"\n{'='*60}\n{100*PASS/(PASS+FAIL) if (PASS+FAIL) else 0:.0f}% pass — "
           f"{PASS} passed, {FAIL} failed")
     return 0 if FAIL == 0 else 1

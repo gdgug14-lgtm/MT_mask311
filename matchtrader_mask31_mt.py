@@ -119,6 +119,26 @@ from mt_credentials import DEFAULTS as _MT_DEFAULTS
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", _MT_DEFAULTS.get("telegram_bot_token", ""))
 TELEGRAM_CHAT_ID   = os.environ.get("TELEGRAM_CHAT_ID", _MT_DEFAULTS.get("telegram_chat_id", ""))
 
+
+def _mt_credential_args() -> dict:
+    """Credentials for MTAdapter: ENVIRONMENT FIRST, then baked defaults.
+
+    §120 TACTICS MODE stripped every baked credential, but __init__ kept passing
+    `_MT_DEFAULTS.get(...)` (always "" now) straight into MTAdapter. MTAdapter
+    validates its ARGUMENTS — not the environment — so a fully configured Railway
+    deployment still died at start-up with "MTAdapter: credentials missing
+    (MATCHTRADER_EMAIL, ...)". The environment is resolved here instead; a value
+    missing from BOTH layers resolves to "" and MTAdapter still raises, so the
+    fail-closed guarantee (§120) is unchanged.
+    """
+    env = os.environ.get
+    return {
+        "user": env("MATCHTRADER_EMAIL") or _MT_DEFAULTS.get("email"),
+        "password": env("MATCHTRADER_PASSWORD") or _MT_DEFAULTS.get("password"),
+        "account_id": env("MATCHTRADER_ACCOUNT_ID") or _MT_DEFAULTS.get("account_id"),
+        "broker_id": env("MATCHTRADER_BROKER_ID") or _MT_DEFAULTS.get("broker_id"),
+    }
+
 # ── Account profile + independently switchable strategy slots ──────────────
 # One Railway deployment manages exactly one account. Clone the service for
 # another account, then change only its environment configuration; never mix
@@ -1265,13 +1285,12 @@ class XJNBot:
         self.tg  = TelegramNotifier(TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID,
                                     BOT_NAME, self.log)
         # §119 port: the SAME bot body speaks Match-Trader through the
-        # TL-surface adapter (mt_adapter.MTAdapter). Credentials come from
-        # the baked module (env still wins inside MatchTraderClient).
+        # TL-surface adapter (mt_adapter.MTAdapter). §120 TACTICS MODE: the
+        # credentials are env-only (mt_credentials ships empty), so resolve them
+        # ENV-FIRST via _mt_credential_args() — MTAdapter validates arguments,
+        # not the environment, and raises before authenticating.
         from mt_adapter import MTAdapter
-        self.client = MTAdapter(
-            user=_MT_DEFAULTS.get("email"), password=_MT_DEFAULTS.get("password"),
-            account_id=_MT_DEFAULTS.get("account_id"),
-            broker_id=_MT_DEFAULTS.get("broker_id"), logger=self.log)
+        self.client = MTAdapter(**_mt_credential_args(), logger=self.log)
         self.guard = GoatRiskGuard(self.log, self.tg)
 
         # Broker-fetched contract specs: pipValuePerLot, min/max lot, lotStep,
