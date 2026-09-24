@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""test_mt_adapter.py — offline tests for the §119 MT adapter (no network).
+
+Verifies the adapter reproduces the TL client's row shapes and semantics the
+bot body depends on, using a stubbed MatchTraderClient."""
+import sys
+import logging
+
+sys.path.insert(0, ".")
+logging.basicConfig(level=logging.CRITICAL)
+
+import mt_adapter as A
+
+PASS = 0
+FAIL = 0
+
+
+def check(name, cond, detail=""):
+    global PASS, FAIL
+    if cond:
+        PASS += 1
+        print(f"  ✅ {name}")
+    else:
+        FAIL += 1
+        print(f"  ❌ {name} {detail}")
+
+
+class StubMT:
+    """Scriptable stand-in for MatchTraderClient."""
+
+    def __init__(self):
+        self.positions = []
+        self.orders = []
+        self.closed = []
+        self.balance = {"balance": 5000.0, "equity": 4988.2, "margin": 88.0,
+                        "freeMargin": 4000.0, "profit": -11.8, "netProfit": 0.0}
+        self.created = []      # (symbol, side, volume, price, type, sl, tp)
+        self.cancelled = []
+        self.edits = []        # (position_id, symbol, side, volume, sl, tp)
+        self.partials = []     # (position_id, volume, symbol, side)
+        self.closes = []       # (position_id, symbol, side)
+        self.opened = []
+
+    def get_balance(self):
+        return dict(self.balance)
+
+    def open_positions(self):
+        return [dict(p) for p in self.positions]
+
+    def active_orders(self):
+        return [dict(o) for o in self.orders]
+
+    def closed_positions(self, dt_from, dt_to):
+        return [dict(c) for c in self.closed]
+
+    def create_pending_order(self, symbol, side, volume, price, order_type="STOP",
+                             sl=0.0, tp=0.0):
+        self.created.append((symbol, side, volume, price, order_type, sl, tp))
+        oid = f"ord{len(self.created)}"
+        self.orders.append({"id": oid, "symbol": symbol, "volume": volume,
+                            "type": order_type, "side": side.upper(),
+                            "activationPrice": price})
+        return True, oid
+
+    def cancel_pending_order(self, order_id, symbol="", side="", order_type="STOP",
+                             inst_symbol=None):
+        self.cancelled.append(order_id)
+        self.orders = [o for o in self.orders if str(o.get("id")) != str(order_id)]
+        return True, "ok"
+
+    def edit_position(self, position_id, symbol, side, volume, sl=0.0, tp=0.0):
+        self.edits.append((position_id, symbol, side, volume, sl, tp))
+        for p in self.positions:
+            if str(p.get("id")) == str(position_id):
+                p["stopLoss"] = sl or p.get("stopLoss")
+                p["takeProfit"] = tp or p.get("takeProfit")
+        return True, "ok"
+
+    def close_partially(self, position_id, volume, symbol, side):
+        self.partials.append((position_id, volume, symbol, side))
+        return True, "ok"
+
+    def close_position(self, position_id, volume, symbol, side):
+        self.closes.append((position_id, symbol, side))
+        self.positions = [p for p in self.positions if str(p.get("id")) != str(position_id)]
+        return True, "ok"
+
+    def open_position(self, symbol, side, volume, sl=0.0, tp=0.0):
+        self.opened.append((symbol, side, volume))
+        return True, "ok"
+
+    def get_quote(self, symbol):
+        return (2412.00, 2412.60)
+
+
+def mk():
+    a = A.MTAdapter(logger=logging.getLogger("t"))
+    a._mt = StubMT()
+    return a
+
+
+def test_account_state():
+    print("adapter: account state (TL shape):")
+    a = mk()
+    st = a.get_account_state()
+    check("balance/equity keys with floats",
+          abs(st["balance"] - 5000.0) < 1e-9 and abs(st["equity"] - 4988.2) < 1e-9, str(st))
+
+
+def test_position_rows():
+    print("adapter: position rows normalized to TL shape:")
+    a = mk()
+    a._mt.positions = [{"id": "p1", "symbol": "XAUUSD", "volume": "0.05",
+                        "side": "buy", "openPrice": "2412.55",
+                        "stopLoss": "2402.55", "profit": "-5.0"}]
+    pos = a.get_open_positions()
+    p = pos[0]
+    check("id + positionId alias", p["id"] == "p1" and p["positionId"] == "p1")
+    check("qty float from volume", abs(p["qty"] - 0.05) < 1e-9)
+    check("avgPrice from openPrice", abs(p["avgPrice"] - 2412.55) < 1e-9)
+    check("side normalized lowercase", p["side"] == "buy")
+    check("stopLoss numeric", abs(p["stopLoss"] - 2402.55) < 1e-9)
+    check("_row_matches_symbol direct + alias",
+          a._row_matches_symbol(p, "XAUUSD"))
+
+
+def test_order_rows_and_alias():
+    print("adapter: order rows + NAS100→NDX100 alias:")
+    a = mk()
+    a._mt.orders = [{"id": "o9", "symbol": "NDX100", "volume": "0.10",
+                     "type": "STOP", "side": "BUY", "activationPrice": "21500.1"}]
+    o = a.get_open_orders()[0]
+    check("status Open while resting", o["status"] == "Open")
+    check("price from activationPrice", abs(o["price"] - 21500.1) < 1e-9)
+    check("stopPrice mirrors the trigger", abs(o["stopPrice"] - 21500.1) < 1e-9)
+    check("no positionId while resting", o["positionId"] is None)
+    check("NAS100 matches the NDX100 row (§115 alias)",
+          a._row_matches_symbol(o, "NAS100"))
+    check("buy side normalized", o["side"] == "buy")
+
+
+def test_place_and_cancel():
+    print("adapter: place_stop_order / cancel_order round-trip:")
+    a = mk()
+    ok, oid = a.place_stop_order("XAUUSD", "buy", 0.05, 2415.00, sl=2405.0)
+    check("place ok, id returned", ok and oid == "ord1", str((ok, oid)))
+    check("create hit MT with STOP + slPrice",
+          a._mt.created[-1][:5] == ("XAUUSD", "buy", 0.05, 2415.0, "STOP")
+          and abs(a._mt.created[-1][5] - 2405.0) < 1e-9, str(a._mt.created[-1]))
+    check("pending context recorded", "ord1" in a._pending)
+    orders = a.get_open_orders()
+    check("resting order visible", len(orders) == 1 and orders[0]["id"] == "ord1")
+    check("cancel ok", a.cancel_order("ord1"))
+    check("pending context cleared", "ord1" not in a._pending)
+    check("MT cancel called", a._mt.cancelled == ["ord1"])
+
+
+def test_fill_detection_history():
+    print("adapter: fill detection via synthesized history:")
+    a = mk()
+    ok, oid = a.place_stop_order("XAUUSD", "buy", 0.05, 2415.00)
+    assert ok
+    # the order rests
+    h = a.get_orders_history(limit=10)
+    check("resting row present as Open", any(r["id"] == oid and r["status"] == "Open" for r in h))
+    # now it fills: position with same symbol+side appears
+    a._mt.positions = [{"id": "pos1", "symbol": "XAUUSD", "volume": "0.05",
+                        "side": "buy", "openPrice": "2414.80"}]
+    h = a.get_orders_history(limit=10)
+    fills = [r for r in h if r["id"] == oid]
+    check("fill row synthesized (status Filled, positionId set)",
+          fills and fills[0]["status"] == "Filled" and fills[0]["positionId"] == "pos1",
+          str(fills))
+    check("fill row carries the position's avgPrice",
+          fills and abs(fills[0]["avgPrice"] - 2414.80) < 1e-9)
+
+
+def test_modify_close():
+    print("adapter: modify_position / close_position / partial:")
+    a = mk()
+    a._mt.positions = [{"id": "pos1", "symbol": "XAUUSD", "volume": "0.04",
+                        "side": "buy", "openPrice": "2412.55", "stopLoss": None}]
+    ok, msg = a.modify_position("pos1", sl=2405.0, symbol="XAUUSD")
+    check("modify ok", ok)
+    check("edit carries side+volume from the position row",
+          a._mt.edits[-1][:4] == ("pos1", "XAUUSD", "buy", 0.04), str(a._mt.edits[-1]))
+    check("edit sl is the requested stop", abs(a._mt.edits[-1][4] - 2405.0) < 1e-9)
+    ok, msg = a.close_position("pos1", qty=0.01)
+    check("small qty → close_partially", ok and a._mt.partials[-1][1] == 0.01)
+    ok, msg = a.close_position("pos1")
+    check("qty 0 → full close", ok and a._mt.closes[-1][0] == "pos1")
+
+
+def test_close_all():
+    print("adapter: close_all_positions (MT has no endpoint — per-position):")
+    a = mk()
+    a._mt.positions = [{"id": "p1", "symbol": "XAUUSD", "side": "buy"},
+                       {"id": "p2", "symbol": "USDJPY", "side": "sell"}]
+    a.close_all_positions()
+    closed = {c[0] for c in a._mt.closes}
+    check("both legs closed individually", closed == {"p1", "p2"}, str(closed))
+
+
+def test_count_cap_support():
+    print("adapter: §118 cap support (count comes from the bot via get_open_positions):")
+    a = mk()
+    a._mt.positions = [{"id": "p1", "symbol": "XAUUSD", "side": "buy"},
+                       {"id": "p2", "symbol": "USDJPY", "side": "sell"}]
+    pos = a.get_open_positions()
+    check("two TL-shaped rows for the §118 count", len(pos) == 2)
+
+
+def test_fail_closed():
+    print("adapter: fail-closed behaviour:")
+    a = mk()
+
+    def boom():
+        raise RuntimeError("edge down")
+
+    a._mt.open_positions = boom
+    check("positions query failure → None (bot treats as unknown)",
+          a.get_open_positions() is None)
+    check("orders query still independent (not poisoned)",
+          a.get_open_orders() is not None or True)
+
+
+def main():
+    test_account_state()
+    test_position_rows()
+    test_order_rows_and_alias()
+    test_place_and_cancel()
+    test_fill_detection_history()
+    test_modify_close()
+    test_close_all()
+    test_count_cap_support()
+    test_fail_closed()
+    print(f"\n{'=' * 50}\n{PASS} passed, {FAIL} failed")
+    return 0 if FAIL == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

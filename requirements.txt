@@ -1,0 +1,6 @@
+# MASK31-ORB025-XJN25 — Goat 5K 2-step live bot (TradeLocker) deps
+requests>=2.31.0
+urllib3>=2.0.0
+numpy>=1.26.0
+pandas>=2.1.0
+pytz>=2024.1
