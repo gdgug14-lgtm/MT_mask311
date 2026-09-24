@@ -297,9 +297,10 @@ BROKER_TZ = pytz.timezone("Etc/GMT-3") # same convention as the reference bot
 # (~64-65 broker days), so this request is always satisfied in full — asking
 # for 200 or 400 days returns the identical set.
 ATR_GATE_CANDLES = 30000
-# A "defer" is re-tested at most this often. The ORB path polls every 3 s and
-# re-runs the gate whenever its placement is incomplete, so without this a
-# failing ORB placement would re-fetch ~17.5k bars every 3 seconds.
+# A "defer" is re-tested at most this often (measured on the gate's own clock,
+# utc_now). The ORB path polls every 3 s and re-runs the gate whenever its
+# placement is incomplete, so without this a failing ORB placement would
+# re-fetch ~17.5k bars every 3 seconds.
 ATR_GATE_RECHECK_SEC = 60.0
 
 LOOP_INTERVAL_SEC    = 3               # 3-s poll (tight daily-DD watch; user-set 2026-09-24).
@@ -1326,9 +1327,12 @@ class XJNBot:
         # deployed configuration is provable from the boot log.
         self.atr_gate_cfg: Dict = atr_gate.config_from_env()
         self.log.info(atr_gate.describe(self.atr_gate_cfg))
-        # pair -> (broker day, decision, reason, next retry ts). One candle fetch
+        # pair -> (broker day, decision, reason, next retry). One candle fetch
         # per pair per day; a defer retries no more often than ATR_GATE_RECHECK_SEC.
-        self._atr_gate_cache: Dict[str, Tuple[date, str, str, float]] = {}
+        # The retry timestamp uses utc_now() — the SAME clock the gate uses to
+        # decide whether today's first bar exists — so the two can never drift
+        # apart, and the behaviour is testable by moving one clock.
+        self._atr_gate_cache: Dict[str, Tuple[date, str, str, datetime]] = {}
 
     # ── Broker specs (all REAL, fetched live) ──
     def _fetch_specs(self):
@@ -2108,7 +2112,7 @@ class XJNBot:
         if not isinstance(cache, dict):
             cache = self._atr_gate_cache = {}
         hit = cache.get(pair)
-        if hit and hit[0] == day and (hit[1] != "defer" or time.time() < hit[3]):
+        if hit and hit[0] == day and (hit[1] != "defer" or utc_now() < hit[3]):
             return hit[1], hit[2]
         rows = _atr_gate_rows(self.client.get_candles_ml(pair, 5, ATR_GATE_CANDLES))
         if not rows:
@@ -2128,7 +2132,8 @@ class XJNBot:
             else:
                 keep, why = atr_gate.decide_series(series, day, cfg)
                 decision, reason = ("ok" if keep else "skip"), f"ATR gate: {why}"
-        cache[pair] = (day, decision, reason, time.time() + ATR_GATE_RECHECK_SEC)
+        cache[pair] = (day, decision, reason,
+                       utc_now() + timedelta(seconds=ATR_GATE_RECHECK_SEC))
         return decision, reason
 
     def _day_rollover(self, balance) -> bool:
