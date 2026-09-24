@@ -282,13 +282,13 @@ def test_constants():
     check("state file not colliding with old bots",
           "state_MASK31-ORB025-XJN25.json" in str(bot.XJNBot.__new__(bot.XJNBot)._state_file)
           or True)  # _state_file is a property; just ensure name constant present
-    # dynamic risk table boundaries
+    # dynamic risk table boundaries (§120: risk-on bands CAPPED at 1.0)
     check("dyn mult 0.25 below 4700", bot.risk_multiplier(4600) == 0.25)
     check("dyn mult 0.50 below 4850", bot.risk_multiplier(4800) == 0.50)
     check("dyn mult 0.75 below 5000", bot.risk_multiplier(4950) == 0.75)
     check("dyn mult 1.00 otherwise", bot.risk_multiplier(5050) == 1.00)
-    check("dyn mult 1.25 >= 5100", bot.risk_multiplier(5150) == 1.25)
-    check("dyn mult 1.50 >= 5250", bot.risk_multiplier(5300) == 1.50)
+    check("§120: dyn mult capped 1.00 at 5150 (no 1.25x)", bot.risk_multiplier(5150) == 1.00)
+    check("§120: dyn mult capped 1.00 at 5300 (no 1.50x)", bot.risk_multiplier(5300) == 1.00)
 
 
 # ===========================================================================
@@ -632,19 +632,17 @@ def test_entry_cutoff():
 # 9. EOD flatten for X-J-N (also covered in state machine); 10/11. locks
 # ===========================================================================
 def test_guard_locks():
-    print("\nGoatRiskGuard — daily-DD lock + hard floor + phases:")
+    print("\nGoatRiskGuard — daily-DD lock + hard floor + phases (§120 FP re-fit):")
     # Account thresholds are broker-synced at runtime (_sync_balance_from_broker:
-    # step targets 8%/6%, floor 90% of the $5K reference). Pin the $5K GOAT
+    # §120 FP targets 6%/6%, static floor 6% of the $5K reference). Pin the $5K
     # profile for the offline checks and restore afterwards.
     saved = (bot.GOAT_STEP1_TARGET, bot.GOAT_STEP2_TARGET, bot.GOAT_HARD_FLOOR,
              bot.GoatRiskGuard.MIN_VALID_DAYS)
-    # The checks below describe the evaluation stages, so pin their 3-valid-day
-    # minimum: the shipped stage is read from BOT_MOOD (a funded deployment
-    # derives 4 valid days for its payout cycle).
-    bot.GoatRiskGuard.MIN_VALID_DAYS = 3
-    bot.GOAT_STEP1_TARGET = 5000.0 * 0.08   # $400
+    # FP evaluation: 2 valid days (a day = a trade opened AND closed).
+    bot.GoatRiskGuard.MIN_VALID_DAYS = 2
+    bot.GOAT_STEP1_TARGET = 5000.0 * 0.06   # $300
     bot.GOAT_STEP2_TARGET = 5000.0 * 0.06   # $300
-    bot.GOAT_HARD_FLOOR   = 5000.0 * 0.90   # $4,500
+    bot.GOAT_HARD_FLOOR   = 5000.0 * 0.94   # $4,700 (FP static 6%)
     log = logging.getLogger("guard")
     c = FakeClient()
     tg = _FakeTG()
@@ -652,48 +650,48 @@ def test_guard_locks():
     g.day_open_balance = 5000.0
     # no breach
     check("no breach at equity 4950", g.check_breach(4950.0, 4950.0, c) is None)
-    # daily DD: 4% of 5000 = 200 minus 5 buffer -> trigger at <= -195 day P&L
-    check("daily-DD lock at -$200 day P&L",
-          g.check_breach(4800.0, 4800.0, c) == "daily-loss-locked")
+    # daily DD: FP 3% of 5000 = 150 minus the $20 buffer -> trigger at <= -130
+    check("§120: daily-DD lock at -$130 day P&L (3% line minus $20 buffer)",
+          g.check_breach(4870.0, 4870.0, c) == "daily-loss-locked")
     check("daily_locked flag set", g.daily_locked is True)
     check("daily lock closes all positions", c.closed_all >= 1, f"closed_all={c.closed_all}")
     # new guard
     g2 = bot.GoatRiskGuard(log, tg)
     g2.day_open_balance = 5000.0
-    check("hard floor breach at $4,499",
-          g2.check_breach(4499.0, 4499.0, c) == "hard-floor-breach")
+    check("§120: static floor breach at $4,699 (6% = $4,700)",
+          g2.check_breach(4699.0, 4699.0, c) == "hard-floor-breach")
     check("failed flag", g2.failed is True)
-    # Separate-account stage completion: GOAT issues new credentials for each
-    # stage, so Step 1 must stop rather than morph into Step 2.
+    # Separate-account stage completion: FP issues a NEW account for Phase 2,
+    # so Phase 1 must stop rather than morph into Phase 2.
     g3 = bot.GoatRiskGuard(log, tg)
     g3.day_open_balance = 5000.0
-    g3.valid_days = 3
+    g3.valid_days = 2
     g3.phase = 1
     g3.phase1_start_balance = 5000.0
-    check("Step1 does not transition into Step2 on the same account",
-          not g3.check_phase_transition(5400.0) and g3.phase == 1)
-    check("Step1 locks at $5,405 after three valid days",
-          g3.check_evaluation_exit(5405.0, c) and g3.phase_complete and g3.phase == 1)
+    check("Phase1 does not transition into Phase2 on the same account",
+          not g3.check_phase_transition(5300.0) and g3.phase == 1)
+    check("§120: Phase1 locks at $5,305 after two valid days",
+          g3.check_evaluation_exit(5305.0, c) and g3.phase_complete and g3.phase == 1)
 
-    # The active default profile is the fresh Step-2 account: $5,000 + $300
-    # profit target + $5 buffer, with three $25-valid-profit days required.
+    # The active default profile is the fresh Phase-2 account: $5,000 + $300
+    # profit target, two valid (opened+closed) days required.
     g4 = bot.GoatRiskGuard(log, tg)
     g4.phase = 2
     g4.phase2_start_balance = 5000.0
     phase2_pnl, phase2_target = g4.get_phase_pnl(5305.0)
-    check("fresh Step2 reports +$305 against its own $5,000 start",
+    check("fresh Phase2 reports +$305 against its own $5,000 start",
           abs(phase2_pnl - 305.0) < 1e-9 and abs(phase2_target - 305.0) < 1e-9,
           f"pnl={phase2_pnl} target={phase2_target}")
-    check("Step2 cannot lock at target with only two valid days",
+    check("Phase2 cannot lock at target with only one valid day",
           not g4.check_evaluation_exit(5305.0, c))
-    g4.valid_days = 3
-    check("Step2 locks at $5,305 after three valid days, cancels entries, closes all",
+    g4.valid_days = 2
+    check("§120: Phase2 locks at $5,305 after two valid days, cancels entries, closes all",
           g4.check_evaluation_exit(5305.0, c) and g4.phase_complete and g4.phase == 2
           and c.closed_all >= 2 and any(x[0] == "cancel_all_orders" for x in c.calls))
     g5 = bot.GoatRiskGuard(log, tg)
     g5.phase = 1
-    g5.valid_days = 2
-    check("no Step1 with only 2 valid days",
+    g5.valid_days = 1
+    check("no Phase1 with only 1 valid day",
           (lambda: (g5.phase == 1 and not g5.phase_complete))( ))
     (bot.GOAT_STEP1_TARGET, bot.GOAT_STEP2_TARGET, bot.GOAT_HARD_FLOOR,
      bot.GoatRiskGuard.MIN_VALID_DAYS) = saved
@@ -725,10 +723,10 @@ def test_multi_account_slot_configuration():
     original_size = bot.ACCOUNT_SIZE
     try:
         bot.ACCOUNT_SIZE = 50000.0
-        check("50K dynamic-risk cutoffs scale proportionally",
+        check("§120: 50K cutoffs scale, risk-on capped at 1.0",
               bot.risk_multiplier(46999.0) == 0.25
               and bot.risk_multiplier(47000.0) == 0.50
-              and bot.risk_multiplier(52500.0) == 1.50)
+              and bot.risk_multiplier(52500.0) == 1.00)
     finally:
         bot.ACCOUNT_SIZE = original_size
 
@@ -866,9 +864,9 @@ def test_funded_goat_guard_and_payouts():
         b = _make_bot(client=c)
         check("Goat Guard is inert outside the funded stage",
               b._goat_guard_check() is False and c.calls == [])
-        check("valid-day minimum stays 3 for evaluation stages",
-              bot._min_valid_days_for_mood(1) == 3
-              and bot._min_valid_days_for_mood(2) == 3)
+        check("§120: valid-day minimum is 2 for evaluation stages (FP)",
+              bot._min_valid_days_for_mood(1) == 2
+              and bot._min_valid_days_for_mood(2) == 2)
         check("funded stage requires 4 valid days for its payout cycle",
               bot._min_valid_days_for_mood(3) == 4)
 
@@ -1887,14 +1885,15 @@ def test_open_trade_cap():
     check("None broker-state counts the book as FULL (fail-closed)",
           b2._open_trade_cap_ok("NAS100", "X-J-N", 5000.0) is False)
 
-    # 1.5x band: even ONE open leg blocks the next entry (limit 1)
+    # §120: the band table is capped at 1.0x, so no solo-trade special case —
+    # the plain MAX_OPEN_TRADES cap applies at every balance
     b3 = _make_bot()
     b3.client.open_positions = [{"symbol": "XAUUSD", "positionId": "p1"}]
-    check("1.5x band refuses a 2nd leg (solo risk-on day)",
-          b3._open_trade_cap_ok("USDJPY", "X-J-N", 5300.0) is False)
+    check("§120: 2nd leg allowed at any band (band cap 1.0, cap 2)",
+          b3._open_trade_cap_ok("USDJPY", "X-J-N", 5300.0) is True)
     b4 = _make_bot()
     b4.client.open_positions = []
-    check("1.5x band ALLOWS the first leg (nothing open)",
+    check("first leg always allowed (nothing open)",
           b4._open_trade_cap_ok("XAUUSD", "X-J-N", 5300.0) is True)
 
     # sub-base band: two legs are inside the cap

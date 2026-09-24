@@ -253,13 +253,16 @@ ORB_MAX_TRADES    = 3                 # max ORB fills/day/pair (mx3)
 # Dynamic-risk multiplier table (applied per trade, scaled to account size).
 # It preserves the validated $5K cutoffs exactly: 4700/4850/5000/5100/5250.
 def risk_multiplier(balance: float) -> float:
+    """§120 RE-FIT (FP 2 Step Pro + zero-breach math, RESULTS.md §120): the
+    de-risk half of the old table is kept, the risk-on half is CAPPED at 1.0.
+    Under FP's 3% daily line ($150), two 1.25x legs = $156.25 worst day —
+    a breach at zero slippage — and two 1.0x legs = $125 stay under the
+    $130 guard. The 1.25x/1.5x bands are therefore removed entirely."""
     ratio = balance / ACCOUNT_SIZE
-    if ratio < 0.94: return 0.25         # protect the 90% hard floor
+    if ratio < 0.94: return 0.25         # protect the 94% static floor
     if ratio < 0.97: return 0.50
     if ratio < 1.00: return 0.75
-    if ratio >= 1.05: return 1.50        # risk-on after 5% account progress
-    if ratio >= 1.02: return 1.25
-    return 1.00
+    return 1.00                          # capped: no 1.25x / 1.5x risk-on bands
 
 
 # ── §118 open-trade cap (user 2026-09-24: "zero daily-DD breaches by construction") ──
@@ -270,10 +273,13 @@ def risk_multiplier(balance: float) -> float:
 MAX_OPEN_TRADES = int(os.environ.get("MAX_OPEN_TRADES", "2"))
 
 # ── GOAT challenge rules ──────────────────────────────────────────────────
-GOAT_DAILY_DD_PCT    = 0.04
-# 0.4% buffer ($20 on 5K): the daily-DD lock fires at day P&L <= -4%*day_open + $20,
-# i.e. -$180 on a $5,000 day-open balance — $20 of real headroom before the firm's -$200 line.
-GOAT_DAILY_DD_BUFFER = ACCOUNT_SIZE * 0.004
+# §120 RE-FIT: FundingPips 2 Step Pro daily DD = 3% of the higher of the
+# day's opening balance/equity (floating counts, resets 00:00 UTC+3).
+GOAT_DAILY_DD_PCT    = 0.03
+# $20 FLAT buffer (§120, user-set): the daily-DD lock fires at day P&L <=
+# -3%*day_open + $20, i.e. -$130 on a $5,000 day-open balance — $20 of real
+# headroom before the firm's -$150 (3%) line.
+GOAT_DAILY_DD_BUFFER = 20.0
 # Stop the evaluation with a small realised-P&L cushion rather than leaving a
 # passed account exposed while a runner waits for its normal exit.
 EVALUATION_EXIT_BUFFER = ACCOUNT_SIZE * 0.001  # 0.1% cushion ($5 on 5K)
@@ -319,8 +325,10 @@ if BOT_MOOD not in (1, 2, 3):
 # days for accounts purchased from 2026-07-25 onward (the current cohort), so
 # the funded stage defaults to 4. Override with the MIN_VALID_DAYS env var.
 def _min_valid_days_for_mood(mood: int) -> int:
-    """Valid trading days a stage needs: 3 for the evaluations, 4 when funded."""
-    return int(os.environ.get("MIN_VALID_DAYS", "4" if mood == 3 else "3"))
+    """§120 RE-FIT: FP 2 Step Pro needs MINIMUM 2 valid trading days per phase
+    (a day counts when a trade is opened AND fully closed — not a profit
+    rule). Funded payout cycles remain env-tunable (default 4)."""
+    return int(os.environ.get("MIN_VALID_DAYS", "4" if mood == 3 else "2"))
 
 
 MIN_VALID_DAYS = _min_valid_days_for_mood(BOT_MOOD)
@@ -583,7 +591,12 @@ class TelegramNotifier:
 
 
 class GoatRiskGuard:
-    VALID_DAY_MIN = CHALLENGE_INITIAL_BALANCE * 0.005  # GOAT: 0.5% of initial balance
+    # §120 RE-FIT: FP counts a day valid when a trade is OPENED and FULLY
+    # CLOSED — no profit threshold. The sentinel 0.0 makes the guard count
+    # any day with at least one closed trade; VALID_DAY_MIN stays as the
+    # legacy profit threshold for the recovery path (harmless at 0.5%).
+    VALID_DAY_RULE = "trade"   # "trade" = FP (opened+closed), "profit" = GOAT
+    VALID_DAY_MIN = CHALLENGE_INITIAL_BALANCE * 0.005  # legacy GOAT threshold
     MIN_VALID_DAYS = MIN_VALID_DAYS   # env-configurable: 3 eval / 4 funded payout
     HISTORY_LOOKBACK_DAYS = 120
 
@@ -611,6 +624,8 @@ class GoatRiskGuard:
         self.daily_profit_capped:   bool = False
         # Pass-secure latch: set once the day's valid-day profit is banked.
         self.secure_engaged:        bool = False
+        # §120: closed-trade counter for the FP "opened AND closed" valid-day rule.
+        self.day_closed_trades:     int = 0
 
     def get_server_date(self) -> date:
         return datetime.now(BROKER_TZ).date()
@@ -636,9 +651,16 @@ class GoatRiskGuard:
         self.lock_reason         = None
         self.daily_profit_capped = False
         self.secure_engaged      = False
-        if prev_day_pnl and float(prev_day_pnl) >= GoatRiskGuard.VALID_DAY_MIN:
+        closed_yesterday = getattr(self, "day_closed_trades", 0)
+        if getattr(self, "VALID_DAY_RULE", "profit") == "trade":
+            if closed_yesterday > 0:
+                self.valid_days += 1
+                self.logger.info(f"Valid trading day counted ({self.valid_days}/{GoatRiskGuard.MIN_VALID_DAYS}) — "
+                                 f"{closed_yesterday} trade(s) opened and closed (FP rule)")
+        elif prev_day_pnl and float(prev_day_pnl) >= GoatRiskGuard.VALID_DAY_MIN:
             self.valid_days += 1
             self.logger.info(f"Valid trading day counted ({self.valid_days}/{GoatRiskGuard.MIN_VALID_DAYS}) — day P&L ${prev_day_pnl:+.2f}")
+        self.day_closed_trades = 0
         return True
 
     def daily_pnl(self, equity):
@@ -977,9 +999,12 @@ def _sync_balance_from_broker(client, log, guard):
         return
     ACCOUNT_BALANCE = live
     ref = CHALLENGE_INITIAL_BALANCE if CHALLENGE_INITIAL_BALANCE > 0 else live
-    GOAT_STEP1_TARGET = ref * 0.08
+    # §120 RE-FIT: FP 2 Step Pro = 6% / 6% (a NEW account is issued after
+    # Phase 1, so each phase anchors to its own account size — 6% of ref
+    # for both). Static max loss = 6% of the STARTING size (was 10%).
+    GOAT_STEP1_TARGET = ref * 0.06
     GOAT_STEP2_TARGET = ref * 0.06
-    GOAT_HARD_FLOOR   = ref * 0.90
+    GOAT_HARD_FLOOR   = ref * 0.94
     if guard.day_open_balance == 0.0:
         guard.day_open_balance = live
     if guard.phase1_start_balance == 0.0:
@@ -1316,14 +1341,14 @@ class XJNBot:
         return ours
 
     def _open_trade_cap_ok(self, pair: str, slot: str, balance: float) -> bool:
-        """True when placing one more leg keeps the book inside §118:
-        total open < MAX_OPEN_TRADES, and at the 1.5x band total open < 1
-        (the risk-on day trades a single full-size leg, nothing beside it).
+        """True when placing one more leg keeps the book inside §118/§120:
+        total open < MAX_OPEN_TRADES. (§120: the 1.5x solo-trade special case
+        is gone — the band table itself is capped at 1.0x.)
         MAX_OPEN_TRADES=0 disables the cap."""
         if MAX_OPEN_TRADES <= 0:
             return True
         open_n = self._open_trade_count()
-        limit = 1 if risk_multiplier(balance) >= 1.50 else MAX_OPEN_TRADES
+        limit = MAX_OPEN_TRADES
         if open_n >= limit:
             self.log.warning(
                 f"[{pair}] {slot} open-trade cap: {open_n} open >= limit {limit} "
