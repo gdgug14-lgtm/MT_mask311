@@ -56,7 +56,8 @@ class StubMT:
 
 def mk():
     """Adapter with a stubbed MT client (offline)."""
-    a = mt_adapter.MTAdapter(logger=bot.setup_logging("test-adapter"))
+    a = mt_adapter.MTAdapter(user="u", password="p", account_id="a",
+                         logger=bot.setup_logging("test-adapter"))
     a._mt = StubMT()
     return a  # noqa: E402
 

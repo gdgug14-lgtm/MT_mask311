@@ -89,6 +89,11 @@ import pytz
 from mt_credentials import DEFAULTS as _MT_DEFAULTS  # (idempotent import)
 MT_ACCOUNT_ID = str(os.environ.get("MATCHTRADER_ACCOUNT_ID",
                                    _MT_DEFAULTS.get("account_id", ""))).strip()
+if not MT_ACCOUNT_ID:
+    # §120 TACTICS MODE: no baked account id. The state-file key needs a stable
+    # tag even when unconfigured (offline tests, stateless tactics runs) — but a
+    # LIVE start is still impossible: MTAdapter raises before authenticating.
+    MT_ACCOUNT_ID = "UNCONFIGURED"
 
 # ── Auth resilience (edge / WAF answers) ───────────────────────────────────
 # TradeLocker sits behind Cloudflare, and a 2xx answer whose body is not JSON

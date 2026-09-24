@@ -94,7 +94,7 @@ class StubMT:
 
 
 def mk():
-    a = A.MTAdapter(logger=logging.getLogger("t"))
+    a = A.MTAdapter(user="u", password="p", account_id="a", logger=logging.getLogger("t"))
     a._mt = StubMT()
     return a
 
