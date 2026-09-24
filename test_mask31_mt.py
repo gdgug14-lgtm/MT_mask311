@@ -2186,14 +2186,17 @@ def test_atr_gate_defers_at_rollover_then_places():
 
 
 # ===========================================================================
-# §124  CREDENTIAL WIRING — a configured deployment must be able to START
+# §124/§125  CREDENTIAL WIRING — a deploy must be able to START either way
 # ===========================================================================
-# mt_credentials ships EMPTY (§120 TACTICS MODE), so the environment is the only
-# credential source. MTAdapter validates its ARGUMENTS (not os.environ) and
-# raises before it authenticates, so the bot must resolve the MATCHTRADER_*
-# variables itself. It used to hand over the (now empty) baked defaults instead,
-# which made the bot crash at start-up on a FULLY CONFIGURED Railway service:
+# MTAdapter validates its ARGUMENTS (not os.environ) and raises before it
+# authenticates, so the bot has to resolve the credentials itself. §120 shipped
+# mt_credentials EMPTY, and __init__ still handed over those empty baked defaults
+# — which made the bot crash at start-up on a FULLY CONFIGURED Railway service:
 #   RuntimeError: MTAdapter: credentials missing (MATCHTRADER_EMAIL, ...)
+# §125 restored the baked credentials (private repo, user's request) so the
+# supported deploy is volume + BOT_STATE_DIR with NO credential variables, and
+# an environment variable still OVERRIDES the baked value. Both paths are pinned
+# below; nothing here ever prints a credential.
 
 _CRED_KEYS = ["MATCHTRADER_EMAIL", "MATCHTRADER_PASSWORD",
               "MATCHTRADER_ACCOUNT_ID", "MATCHTRADER_BROKER_ID"]
@@ -2268,6 +2271,46 @@ def test_credential_wiring():
         mt_credentials.DEFAULTS.update(saved_defaults)
 
 
+def _mask(args):
+    """Never let a check's failure detail print a credential (or an absence of
+    one) as anything but a word."""
+    return {k: ("set" if str(v or "").strip() else "MISSING") for k, v in args.items()}
+
+
+def test_baked_credentials_alone_can_start():
+    """§125 — THE SUPPORTED DEPLOY: credentials baked in `mt_credentials.py`, NO
+    MATCHTRADER_* variables set on the service, only the volume + BOT_STATE_DIR."""
+    import mt_credentials
+    saved = {k: os.environ.get(k) for k in _CRED_KEYS}
+    saved_defaults = dict(mt_credentials.DEFAULTS)
+    try:
+        for k in _CRED_KEYS:
+            os.environ.pop(k, None)
+        baked = {k: str(v or "").strip() for k, v in mt_credentials.DEFAULTS.items()}
+        check("the shipped module carries the live credential set",
+              all(baked.get(k) for k in ("base_url", "email", "password",
+                                         "account_id", "broker_id")),
+              {k: bool(v) for k, v in baked.items()})
+        args = bot._mt_credential_args()
+        check("with no env vars, the baked credentials are used",
+              all(str(v or "").strip() for v in args.values()), _mask(args))
+        adapter = mt_adapter.MTAdapter(**args)
+        check("a baked-only deploy constructs the adapter (no env needed)",
+              adapter._mt.account_id == args["account_id"], _mask(args))
+        check("the baked base_url reaches the MT client",
+              adapter._mt.base_url.rstrip("/") == baked["base_url"].rstrip("/"), "")
+        check("the bot's state key uses the baked account id",
+              bot.MT_ACCOUNT_ID == baked["account_id"], "")
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        mt_credentials.DEFAULTS.clear()
+        mt_credentials.DEFAULTS.update(saved_defaults)
+
+
 def test_credential_resolver_is_wired_into_init():
     """Source guard on the exact regression: __init__ routed the baked (empty)
     defaults into MTAdapter instead of resolving the environment first."""
@@ -2309,6 +2352,7 @@ def run_all():
     test_atr_gate()
     test_atr_gate_defers_at_rollover_then_places()
     test_credential_wiring()
+    test_baked_credentials_alone_can_start()
     test_credential_resolver_is_wired_into_init()
     print(f"\n{'='*60}\n{100*PASS/(PASS+FAIL) if (PASS+FAIL) else 0:.0f}% pass — "
           f"{PASS} passed, {FAIL} failed")
