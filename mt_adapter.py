@@ -67,6 +67,18 @@ class MTAdapter:
     def __init__(self, user="", password="", server="", env="", logger=None,
                  account_id: str = "", broker_id: str = "1"):
         self.logger = logger
+        # §120 TACTICS MODE: fail closed when credentials are absent — the bot
+        # must be UNRUNNABLE rather than trade on a partial config. mt_credentials
+        # ships EMPTY now; only real environment variables can fill these in.
+        missing = [k for k, v in {
+            "MATCHTRADER_EMAIL": user, "MATCHTRADER_PASSWORD": password,
+            "MATCHTRADER_ACCOUNT_ID": account_id,
+        }.items() if not str(v or "").strip()]
+        if missing:
+            raise RuntimeError(
+                "MTAdapter: credentials missing (" + ", ".join(missing) + ") — "
+                "the bot will not start. Set the environment variables in the "
+                "deployment; no baked credentials exist in this repository.")
         self._mt = MatchTraderClient(
             email=(user or None), password=(password or None),
             account_id=(account_id or None), broker_id=(broker_id or None),

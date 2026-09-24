@@ -83,6 +83,9 @@ import pytz
 # §119 port: the TradeLocker credential block is REMOVED. The Match-Trader
 # credentials arrive through mt_credentials.DEFAULTS (env still wins) and are
 # consumed by mt_adapter.MTAdapter in XJNBot.__init__.
+# §120 TACTICS MODE: baked credentials REMOVED. Env-only, fail-closed
+# (MatchTraderClient raises before authenticating when a required value is
+# missing) — the bot cannot trade until the deployment provides them.
 from mt_credentials import DEFAULTS as _MT_DEFAULTS  # (idempotent import)
 MT_ACCOUNT_ID = str(os.environ.get("MATCHTRADER_ACCOUNT_ID",
                                    _MT_DEFAULTS.get("account_id", ""))).strip()
