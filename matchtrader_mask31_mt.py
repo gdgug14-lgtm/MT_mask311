@@ -279,7 +279,10 @@ ORDER_STAGGER_JITTER = (0.5, 2.0)
 MAX_SPREAD_PIPS      = {               # kill a signal if spread is out of control
     "XAUUSD": 12.0,                    #   ≈ 1.2 gold dollars
     "USDJPY": 4.0,                     #   ≈ 0.04 yen
-    "NAS100": 8.0,                     #   ≈ 8 index points
+    # §119: on MT, NAS100 (NDX100) has multiplier 20 → $20/pip/lot vs TL's $10.
+    # The cap is a FRACTION-OF-1R guard, so it halves to keep the same dollar
+    # meaning (8.0 TL pips × $10 = $80 ≈ 4.0 MT pips × $20).
+    "NAS100": 4.0,                     #   ≈ 8 index points at MT's $20/pip/lot
 }
 
 BOT_NAME = "MASK31-ORB025-XJN25"
@@ -3664,15 +3667,15 @@ def record_payout():
 
 def run_test():
     """OFFLINE unit tests ONLY (per the mission and the LIVE-BOT TECHNICAL
-    HANDBOOK testing pattern). Delegates to test_mask31_025x.py — never
+    HANDBOOK testing pattern). Delegates to test_mask31_mt.py — never
     authenticates, never contacts the broker, never places orders, never
     sends Telegram messages. Run:  python3 tradelocker_mask31_025x.py --test"""
     here = Path(__file__).resolve().parent
-    runner = here / "test_mask31_025x.py"
+    runner = here / "test_mask31_mt.py"
     if runner.exists():
         import subprocess
         return subprocess.call([sys.executable, str(runner)])
-    print("test_mask31_025x.py not found — nothing to run")
+    print("test_mask31_mt.py not found — nothing to run")
     return 1
 
 

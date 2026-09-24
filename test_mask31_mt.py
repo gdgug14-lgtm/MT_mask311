@@ -1384,7 +1384,7 @@ def test_cli():
     print("\nCLI dispatch (--test offline / --stats / --reset):")
     # --test path: run_test delegates to the offline file (no broker).
     here = Path(__file__).resolve().parent
-    check("--test delegate exists", (here / "test_mask31_025x.py").exists())
+    check("--test delegate exists", (here / "test_mask31_mt.py").exists())
     # _state_file uniqueness vs other bots
     check("unique state filename", bot.BOT_NAME == "MASK31-ORB025-XJN25")
     # stats/reset do not crash offline
