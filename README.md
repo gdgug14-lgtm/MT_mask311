@@ -15,19 +15,30 @@ Same strategy, same rules, same guards — different platform API.
   credentials — this repo must stay PRIVATE. They are also in git history
   (`e720d32`, `ec2fc29`), so deleting the file does not remove them: ROTATE if ever
   exposed.
-- Tests: `python3 test_mask31_mt.py` (297 checks) + `python3 test_atr_gate.py` (35)
-  + `python3 test_mt_adapter.py` (32) — 364 checks, all offline
-- Preflight: `python3 mt_preflight.py` (auth/specs/candles/quotes + tiny probe trade)
+- Tests: `python3 test_mask31_mt.py` (312 checks) + `python3 test_atr_gate.py` (35)
+  + `python3 test_mt_adapter.py` (32) — 379 checks, all offline
+- Preflight: `python3 mt_preflight.py --no-trade` (READ-ONLY: auth/specs/candles/
+  quotes). Without `--no-trade` it ALSO places a tiny 0.01-lot stop + a market
+  probe — never point that at an account you are not happy to trade.
 
 Deploy (Railway or any container): start command `python3 matchtrader_mask31_mt.py`,
-a volume mounted at `/data`, and ONE variable:
+and a volume mounted at `/data`. That is the whole configuration:
 
-    BOT_STATE_DIR=/data/state      state/phase must survive container restarts
+- State/logs auto-resolve to `/data/state` + `/data/logs` when the `/data` volume
+  exists (falling back to `./state`, `./logs` otherwise), so a forgotten
+  `BOT_STATE_DIR` no longer silently loses the state file across restarts.
+  `BOT_STATE_DIR` / `BOT_LOG_DIR` still OVERRIDE that.
+- The credentials are baked in `mt_credentials.py`, so no `MATCHTRADER_*`
+  variables are needed. Every variable still OVERRIDES the baked value, which is
+  the supported way to rotate a credential without a code change.
 
-The credentials are baked in `mt_credentials.py`, so no `MATCHTRADER_*` variables
-are needed — the volume alone is enough. Every variable still OVERRIDES the baked
-value, which is the supported way to rotate a credential without a code change.
-Optional: `BOT_MOOD=1` (already the default), `BOT_LOG_DIR=/data/logs`,
-`ATR_GATE=0` (roll the §123 ATR gate back off), `MAX_OPEN_TRADES`, `ACCOUNT_SIZE`,
-and `ENABLE_XJN_<PAIR>` / `ENABLE_ORB_<PAIR>` to stand a single slot down.
-Boot log line 2 prints the resolved `State dir:` so the mount can be verified.
+Dependencies: `requirements.txt` includes **`curl_cffi`**, which is REQUIRED on
+Railway — the FundingPips manager plane sits behind a Cloudflare managed challenge
+and answers `403 / "Just a moment..."` to a plain `requests` handshake from a
+datacenter IP. The client falls back to `requests` if the import fails, but on
+Railway that fallback is exactly the crash-loop this dependency prevents (§126).
+
+Optional: `BOT_MOOD=1` (already the default), `ATR_GATE=0` (roll the §123 ATR gate
+back off), `MAX_OPEN_TRADES`, `ACCOUNT_SIZE`, and `ENABLE_XJN_<PAIR>` /
+`ENABLE_ORB_<PAIR>` to stand a single slot down. Boot log line 2 prints the
+resolved `State dir:` so the mount can be verified.

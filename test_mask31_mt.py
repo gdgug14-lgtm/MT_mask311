@@ -2321,6 +2321,115 @@ def test_credential_resolver_is_wired_into_init():
           '_MT_DEFAULTS.get("email")' not in src, "")
 
 
+# ===========================================================================
+# §126  STARTUP AUTH BACKOFF + VOLUME-AWARE STATE DIRS
+#   (a) the deploy crashed with `curl_cffi` absent -> Cloudflare 403 -> auth
+#       failed -> `sys.exit(1)` -> Railway restarted ~1x/s. requirements.txt
+#       carries the dependency now; the SECOND half is that the startup handshake
+#       was single-shot, so even a transient edge blip became a restart storm.
+#   (b) the documented deploy is "mount a volume at /data"; a forgotten
+#       BOT_STATE_DIR silently lost the state file (re-entering a taken trade).
+# ===========================================================================
+
+def test_startup_auth_backoff_and_state_dirs():
+    print("startup auth backoff + volume-aware state dirs (\u00a7126):")
+
+    # (a) run() must go through the retrying handshake, never a bare one-shot.
+    run_src = inspect.getsource(bot.XJNBot.run)
+    check("run() uses the retrying startup handshake",
+          "_authenticate_with_backoff()" in run_src, "")
+    check("run() no longer authenticates in a single attempt",
+          "self.client.authenticate()" not in run_src, "")
+    check("run() still exits non-zero so Railway may restart",
+          "raise SystemExit(1)" in run_src, "")
+    check("the ephemeral warning only fires off a mounted volume",
+          "not STATE_DIR.is_absolute()" in run_src, "")
+
+    real_sleep = bot.time.sleep
+    real_attempts, real_base = bot.AUTH_MAX_ATTEMPTS, bot.AUTH_BASE_DELAY
+    real_max, real_jit = bot.AUTH_MAX_DELAY, bot.AUTH_JITTER
+
+    class _Flaky:
+        def __init__(self, succeed_on):
+            self.calls, self.succeed_on = 0, succeed_on
+        def authenticate(self):
+            self.calls += 1
+            return self.calls >= self.succeed_on
+
+    b = bot.XJNBot.__new__(bot.XJNBot)
+    b.log = logging.getLogger("test-startup-auth")
+    b.client = _Flaky(succeed_on=3)
+    sleeps = []
+    try:
+        bot.AUTH_MAX_ATTEMPTS, bot.AUTH_BASE_DELAY = 5, 1.0
+        bot.AUTH_MAX_DELAY, bot.AUTH_JITTER = 8.0, 0.0
+        bot.time.sleep = lambda s: sleeps.append(s)
+        ok = b._authenticate_with_backoff()
+    finally:
+        bot.time.sleep = real_sleep
+        bot.AUTH_MAX_ATTEMPTS, bot.AUTH_BASE_DELAY = real_attempts, real_base
+        bot.AUTH_MAX_DELAY, bot.AUTH_JITTER = real_max, real_jit
+    check("a transient failure is retried until it succeeds", ok is True, "")
+    check("it took exactly 3 attempts", b.client.calls == 3, str(b.client.calls))
+    check("it backed off between attempts (1s then 2s, growing)",
+          sleeps == [1.0, 2.0], str(sleeps))
+
+    class _Dead:
+        def __init__(self):
+            self.calls = 0
+        def authenticate(self):
+            self.calls += 1
+            return False
+
+    b2 = bot.XJNBot.__new__(bot.XJNBot)
+    b2.log = logging.getLogger("test-startup-auth")
+    b2.client = _Dead()
+    try:
+        bot.time.sleep = lambda s: None
+        ok2 = b2._authenticate_with_backoff()
+    finally:
+        bot.time.sleep = real_sleep
+    check("a dead edge eventually gives up (returns False, no runaway)",
+          ok2 is False, "")
+    check("it exhausted exactly the AUTH_MAX_ATTEMPTS budget",
+          b2.client.calls == max(1, bot.AUTH_MAX_ATTEMPTS), str(b2.client.calls))
+
+    # (b) state-dir resolution: env -> mounted /data -> ./<name>.
+    saved = {k: os.environ.get(k) for k in ("BOT_STATE_DIR", "BOT_LOG_DIR")}
+    real_is_dir = Path.is_dir
+    try:
+        os.environ["BOT_STATE_DIR"] = "/custom/state"
+        check("an explicit BOT_STATE_DIR always wins",
+              bot._resolve_dir("BOT_STATE_DIR", "state") == Path("/custom/state"), "")
+        os.environ.pop("BOT_STATE_DIR", None)
+        got_local = bot._resolve_dir("BOT_STATE_DIR", "state")
+        check("unset env + no /data volume -> ./state fallback",
+              got_local == Path("./state"), str(got_local))
+        Path.is_dir = lambda self: True if str(self) == "/data" else real_is_dir(self)
+        got_vol = bot._resolve_dir("BOT_STATE_DIR", "state")
+        check("a mounted /data volume is auto-detected -> /data/state",
+              got_vol == Path("/data/state"), str(got_vol))
+        check("logs follow the same volume-aware rule",
+              bot._resolve_dir("BOT_LOG_DIR", "logs") == Path("/data/logs"), "")
+    finally:
+        Path.is_dir = real_is_dir
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    # (c) every entrypoint must be able to BUILD the adapter. mt_preflight did
+    #     `MTAdapter(logger=log)` bare and raised "credentials missing" even on a
+    #     fully baked/environment-configured deployment (§126).
+    import mt_preflight
+    pf_src = inspect.getsource(mt_preflight.main)
+    check("mt_preflight resolves credentials with the bot's resolver",
+          "_mt_credential_args()" in pf_src, "")
+    check("mt_preflight no longer builds MTAdapter without credentials",
+          "MTAdapter(logger=" not in pf_src, "")
+
+
 def run_all():
     test_constants()
     test_prior_day_levels()
@@ -2354,6 +2463,7 @@ def run_all():
     test_credential_wiring()
     test_baked_credentials_alone_can_start()
     test_credential_resolver_is_wired_into_init()
+    test_startup_auth_backoff_and_state_dirs()
     print(f"\n{'='*60}\n{100*PASS/(PASS+FAIL) if (PASS+FAIL) else 0:.0f}% pass — "
           f"{PASS} passed, {FAIL} failed")
     return 0 if FAIL == 0 else 1

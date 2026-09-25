@@ -101,13 +101,12 @@ if not MT_ACCOUNT_ID:
     MT_ACCOUNT_ID = "UNCONFIGURED"
 
 # ── Auth resilience (edge / WAF answers) ───────────────────────────────────
-# TradeLocker sits behind Cloudflare, and a 2xx answer whose body is not JSON
-# (empty body, HTML challenge, proxy page) is an edge or rate-limit answer —
-# NOT a credential problem. It used to surface as
-# "Auth exception: Expecting value: line 1 column 1 (char 0)" and the process
-# exited instantly, so Railway restarted the container every ~1.5 s and the
-# same non-JSON answer kept coming back. Retry the auth handshake with backoff
+# The platform sits behind Cloudflare, and an HTML challenge / proxy page is an
+# EDGE answer, NOT a credential problem. Retry the auth handshake with backoff
 # and log the real HTTP answer, so one deploy log answers the question.
+# §126: these knobs are wired into XJNBot._authenticate_with_backoff() — the
+# STARTUP handshake used to be single-shot + `sys.exit(1)`, so one transient
+# refusal made Railway restart the container about once a second.
 AUTH_MAX_ATTEMPTS = int(os.environ.get("AUTH_MAX_ATTEMPTS", "5"))
 AUTH_BASE_DELAY   = float(os.environ.get("AUTH_BASE_DELAY", "6"))
 AUTH_MAX_DELAY    = float(os.environ.get("AUTH_MAX_DELAY", "60"))
@@ -338,11 +337,24 @@ MAX_SPREAD_PIPS      = {               # kill a signal if spread is out of contr
 }
 
 BOT_NAME = "MASK31-ORB025-XJN25"
-# Persisting state/logs to a Railway-mounted volume (BOT_STATE_DIR=/data/state
-# + a /data volume) lets phase/valid-day state survive container restarts;
-# defaults stay local ./state ./logs when the env vars are unset.
-STATE_DIR = Path(os.environ.get("BOT_STATE_DIR", "./state")); STATE_DIR.mkdir(parents=True, exist_ok=True)
-LOG_DIR   = Path(os.environ.get("BOT_LOG_DIR", "./logs"));  LOG_DIR.mkdir(parents=True, exist_ok=True)
+# Persisting state/logs to a Railway-mounted volume lets phase/valid-day state
+# survive container restarts. Resolution order, so the documented "mount a
+# volume at /data" deploy also works when BOT_STATE_DIR is forgotten — a lost
+# state file re-entered a trade already taken on the TradeLocker Mask31, so the
+# fallback is deliberately volume-aware (§125 / §126):
+#   1. explicit BOT_STATE_DIR / BOT_LOG_DIR
+#   2. a mounted /data volume -> /data/state, /data/logs
+#   3. ./state, ./logs (local runs)
+def _resolve_dir(env_key: str, volume_sub: str) -> Path:
+    explicit = os.environ.get(env_key)
+    if explicit:
+        return Path(explicit)
+    if Path("/data").is_dir():
+        return Path("/data") / volume_sub
+    return Path(f"./{volume_sub}")
+
+STATE_DIR = _resolve_dir("BOT_STATE_DIR", "state"); STATE_DIR.mkdir(parents=True, exist_ok=True)
+LOG_DIR   = _resolve_dir("BOT_LOG_DIR", "logs");    LOG_DIR.mkdir(parents=True, exist_ok=True)
 
 ACCOUNT_BALANCE      = 0.0
 GOAT_STEP1_TARGET    = 0.0
@@ -1422,8 +1434,6 @@ class XJNBot:
                 f"(cap {limit} at the {risk_multiplier(balance)}x band)")
             return False
         return True
-
-    # ── Persistence ──
 
     # ── Persistence ──
     @property
@@ -3557,6 +3567,34 @@ class XJNBot:
             self.log.info(f"Main loop recovered after {self._error_count} error(s)")
             self._error_count = 0
 
+    def _authenticate_with_backoff(self) -> bool:
+        """Startup handshake with bounded backoff (§111 / TradeLocker e7c09f1).
+
+        `client.authenticate()` is a SINGLE attempt (MTAdapter calls the client's
+        one-shot login), so a transient edge answer — Cloudflare challenge, 5xx,
+        network — returned False at once and `run()` exited 1. Railway then
+        restarted the container about once a second and the SAME refusal kept
+        coming back (the §111 failure mode). Retry with the AUTH_* knobs instead.
+
+        Missing credentials never reach here: MTAdapter raises at construction,
+        which is the §120 fail-closed guarantee, unchanged. A genuine credential
+        rejection simply exhausts the budget — after which the caller exits once,
+        not once per second.
+        """
+        attempts = max(1, AUTH_MAX_ATTEMPTS)
+        for attempt in range(1, attempts + 1):
+            if self.client.authenticate():
+                return True
+            if attempt >= attempts:
+                break
+            delay = min(AUTH_BASE_DELAY * (2 ** (attempt - 1)), AUTH_MAX_DELAY) \
+                + random.uniform(0.0, max(0.0, AUTH_JITTER))
+            self.log.warning(
+                "Startup authentication attempt %d/%d failed — retrying in %.1fs",
+                attempt, attempts, delay)
+            time.sleep(delay)
+        return False
+
     # ── Main loop ──
     def run(self):
         global ACCOUNT_BALANCE
@@ -3572,14 +3610,24 @@ class XJNBot:
         self.log.info(
             f"State dir: {STATE_DIR} | BOT_STATE_DIR={state_env or '<unset>'} | "
             f"log dir: {LOG_DIR} | state file present: {self._state_file.exists()}")
-        if not state_env:
+        # §126: only warn when we are genuinely on the ephemeral filesystem —
+        # an unset BOT_STATE_DIR with a mounted /data volume now resolves to
+        # /data/state (absolute), so the documented volume-only deploy is safe.
+        if not state_env and not STATE_DIR.is_absolute():
             self.log.warning(
-                "BOT_STATE_DIR is unset — state lives in the ephemeral container "
-                "filesystem and will NOT survive a restart (mount a volume and "
-                "set BOT_STATE_DIR=/data/state)")
+                "BOT_STATE_DIR is unset and no /data volume is mounted — state "
+                "lives in the ephemeral container filesystem and will NOT survive "
+                "a restart (mount a volume at /data, or set BOT_STATE_DIR)")
 
-        if not self.client.authenticate():
-            self.log.error("Authentication failed — exiting")
+        if not self._authenticate_with_backoff():
+            self.log.error(
+                "Authentication failed after %d attempt(s) — exiting",
+                max(1, AUTH_MAX_ATTEMPTS))
+            self.tg.send(
+                f"🚨 {BOT_NAME} could not authenticate after "
+                f"{max(1, AUTH_MAX_ATTEMPTS)} attempt(s). Check the Cloudflare "
+                f"wall (is curl_cffi installed?) and the credentials. "
+                f"The container will restart.")
             sys.exit(1)
 
         startup_state = _sync_balance_from_broker(self.client, self.log, self.guard)

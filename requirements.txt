@@ -1,6 +1,17 @@
-# MASK31-ORB025-XJN25 — Goat 5K 2-step live bot (TradeLocker) deps
+# MASK31-ORB025-XJN25 — Match-Trader Mask31 live bot deps
 requests>=2.31.0
 urllib3>=2.0.0
 numpy>=1.26.0
 pandas>=2.1.0
 pytz>=2024.1
+
+# Cloudflare bot wall on mtr-platform.fundingpips.com (added 2026-09-25): the
+# manager plane sits behind a Cloudflare managed challenge and answers 403 +
+# "Just a moment..." to a plain requests/OpenSSL handshake from a datacenter IP.
+# curl_cffi speaks with a real Chrome TLS (JA3/JA4) + HTTP/2 fingerprint, which
+# clears it (verified live from Railway's own egress on MT_comb-E, RESULTS.md
+# §111). WITHOUT this line the client silently falls back to requests, every
+# /manager/platform-details call is challenged, authenticate() fails and Railway
+# restart-loops. The client still falls back if the import ever fails, so this
+# is an upgrade, never a hard requirement (RESULTS.md §126).
+curl_cffi>=0.7.0

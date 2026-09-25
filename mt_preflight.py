@@ -26,6 +26,12 @@ from datetime import datetime, timezone
 
 from mt_adapter import MTAdapter
 
+# §126: MTAdapter validates its ARGUMENTS (env-first resolution lives in the bot
+# module, §124), so this tool must resolve the credentials the same way instead
+# of calling `MTAdapter()` bare — which raised `credentials missing` even on a
+# fully baked/environment-configured deployment.
+from matchtrader_mask31_mt import _mt_credential_args
+
 PASS = []
 FAIL = []
 
@@ -40,7 +46,7 @@ def main(no_trade: bool) -> int:
     logging.basicConfig(level=logging.INFO,
                         format="%(asctime)s | %(levelname)s | %(message)s")
     log = logging.getLogger("preflight")
-    a = MTAdapter(logger=log)
+    a = MTAdapter(**_mt_credential_args(), logger=log)
 
     print("== 1. auth ==")
     ok = a.authenticate()
