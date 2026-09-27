@@ -238,6 +238,8 @@ def _make_bot(tg=None, client=None):
     b.orb_trades = {}
     b._day_setup_skipped = {}
     b._repair_next_at = {}
+    b._admitted_day = None
+    b._admitted_setups = []
     b._error_count = 0
     b._last_heartbeat = None
     b._broker_reconciled = False
@@ -650,9 +652,9 @@ def test_guard_locks():
     g.day_open_balance = 5000.0
     # no breach
     check("no breach at equity 4950", g.check_breach(4950.0, 4950.0, c) is None)
-    # daily DD: FP 3% of 5000 = 150 minus the $20 buffer -> trigger at <= -130
-    check("§120: daily-DD lock at -$130 day P&L (3% line minus $20 buffer)",
-          g.check_breach(4870.0, 4870.0, c) == "daily-loss-locked")
+    # daily DD: FP 3% of 5000 = 150 minus the 0.5% ($25) lock buffer -> <= -125
+    check("daily-DD lock at -$125 day P&L (3% line minus the 0.5% lock buffer)",
+          g.check_breach(4875.0, 4875.0, c) == "daily-loss-locked")
     check("daily_locked flag set", g.daily_locked is True)
     check("daily lock closes all positions", c.closed_all >= 1, f"closed_all={c.closed_all}")
     # new guard
@@ -1643,9 +1645,14 @@ def test_restart_day_ownership():
           ok6 and b6.day_levels_computed is None, str(b6.day_levels_computed))
     b6._day_rollover(5000.0)
     placed6 = sorted({p[0] for p in c6.placed})
-    check("rollover then completes the missing pairs",
-          placed6 == sorted(b6.combo) and b6.day_levels_computed == b6._broker_day(),
+    # Mask31 Winner 2%: the day admits at most 2 setups in admission order, so a
+    # 3-pair day places XAUUSD + USDJPY and stands NAS100 down (not a concurrency
+    # cap — see DAY_SETUP_CAP). The day is still latched by the rollover.
+    check("rollover admits the day's first 2 setups (Mask31 Winner 2% cap)",
+          placed6 == sorted(["XAUUSD", "USDJPY"]) and b6.day_levels_computed == b6._broker_day(),
           f"placed={c6.placed}")
+    check("rollover stands the 3rd setup down at the cap",
+          b6._day_setup_skipped.get("NAS100") is not None, str(b6._day_setup_skipped))
     check("rollover still refuses the already-broken side",
           all(p[1] != "buy" for p in c6.placed), f"placed={c6.placed}")
 
@@ -1859,69 +1866,116 @@ def test_auth_edge_resilience():
           a3.authenticate() is True)
 
 
-def test_open_trade_cap():
-    print("\n§118 open-trade cap (MAX_OPEN_TRADES=2, 1.5x band -> 1):")
-    check("MAX_OPEN_TRADES == 2", bot.MAX_OPEN_TRADES == 2, str(bot.MAX_OPEN_TRADES))
+def test_day_setup_cap():
+    print("\nMask31 Winner 2% setups/day cap (DAY_SETUP_CAP=2, engine admission order):")
+    check("DAY_SETUP_CAP == 2", bot.DAY_SETUP_CAP == 2, str(bot.DAY_SETUP_CAP))
+    check("iteration order == nyrange_fp.ORDER (X-J-N then ORB)",
+          [(p, "xjn") for p in bot.COMBO_PAIRS]
+          + [(p, "orb") for p in bot.ORB_PAIRS]
+          == [("XAUUSD", "xjn"), ("USDJPY", "xjn"), ("NAS100", "xjn"),
+              ("XAUUSD", "orb"), ("USDJPY", "orb")],
+          str(bot.COMBO_PAIRS) + str(bot.ORB_PAIRS))
 
     b = _make_bot()
-    # two open legs (X-J-N XAUUSD + ORB USDJPY) — _match_pair must see both
-    b.client.open_positions = [
-        {"symbol": "XAUUSD", "positionId": "p1"},
-        {"symbol": "USDJPY", "positionId": "p2"},
-    ]
-    check("2 open legs counted across both slots", b._open_trade_count() == 2)
+    # The first two setups of the day are admitted, in admission order.
+    check("1st setup admitted (XAUUSD xjn)",
+          b._day_setup_cap_ok("XAUUSD", "xjn", 5000.0) is True)
+    b._mark_setup_admitted("XAUUSD", "xjn")
+    check("2nd setup admitted (USDJPY xjn)",
+          b._day_setup_cap_ok("USDJPY", "xjn", 5000.0) is True)
+    b._mark_setup_admitted("USDJPY", "xjn")
+    # The 3rd setup is dropped, exactly like the strategy's count_cap_filter.
+    check("3rd setup (NAS100 xjn) dropped at the cap",
+          b._day_setup_cap_ok("NAS100", "xjn", 5000.0) is False)
+    check("ORB slot also dropped once the day is full",
+          b._day_setup_cap_ok("XAUUSD", "orb", 5000.0) is False)
+    tg_txt = " ".join(m for m in getattr(b.tg, "sent", []))
+    check("cap skip is announced on Telegram",
+          "setups already admitted" in tg_txt, tg_txt[:80])
 
-    # at the base band: a third leg must be refused (2 >= cap 2)
-    check("cap refuses a 3rd leg at the 1.0x band",
-          b._open_trade_cap_ok("NAS100", "X-J-N", 5000.0) is False)
-    # the failure must be fail-closed: unreadable broker state counts as full
-    def boom():
-        raise RuntimeError("edge down")
-    b.client.get_open_positions = boom
-    check("broker-state failure counts the book as FULL (fail-closed)",
-          b._open_trade_cap_ok("NAS100", "X-J-N", 5000.0) is False)
+    # An already-admitted setup is never re-counted (restart / repair safety).
+    check("already-admitted setup re-checks True (no double count)",
+          b._day_setup_cap_ok("XAUUSD", "xjn", 5000.0) is True)
+    check("still exactly 2 admitted after the re-check",
+          len(b._admitted_setups) == 2, str(b._admitted_setups))
+
+    # One X-J-N setup leaves one slot for the ORB slot (admission order).
     b2 = _make_bot()
-    b2.client.get_open_positions = lambda: None
-    check("None broker-state counts the book as FULL (fail-closed)",
-          b2._open_trade_cap_ok("NAS100", "X-J-N", 5000.0) is False)
+    b2._mark_setup_admitted("XAUUSD", "xjn")
+    check("ORB XAUUSD admitted as the 2nd setup",
+          b2._day_setup_cap_ok("XAUUSD", "orb", 5000.0) is True)
+    b2._mark_setup_admitted("XAUUSD", "orb")
+    check("USDJPY ORB dropped as the 3rd",
+          b2._day_setup_cap_ok("USDJPY", "orb", 5000.0) is False)
 
-    # §120: the band table is capped at 1.0x, so no solo-trade special case —
-    # the plain MAX_OPEN_TRADES cap applies at every balance
+    # A new broker day resets the budget.
     b3 = _make_bot()
-    b3.client.open_positions = [{"symbol": "XAUUSD", "positionId": "p1"}]
-    check("§120: 2nd leg allowed at any band (band cap 1.0, cap 2)",
-          b3._open_trade_cap_ok("USDJPY", "X-J-N", 5300.0) is True)
+    b3._mark_setup_admitted("XAUUSD", "xjn")
+    b3._mark_setup_admitted("USDJPY", "xjn")
+    b3._admitted_day = bot.date(2000, 1, 1)   # a stale day
+    check("a new broker day resets the setups/day budget",
+          b3._day_setup_cap_ok("NAS100", "xjn", 5000.0) is True)
+
+    lv = {"day": "2026-09-15", "high": 155.0, "low": 153.3,
+          "range": 1.69, "n_bars": 288}
+    # Integration: _place_day_orders refuses to place once the day is full.
     b4 = _make_bot()
-    b4.client.open_positions = []
-    check("first leg always allowed (nothing open)",
-          b4._open_trade_cap_ok("XAUUSD", "X-J-N", 5300.0) is True)
+    b4._mark_setup_admitted("XAUUSD", "xjn")
+    b4._mark_setup_admitted("USDJPY", "xjn")
+    b4._place_day_orders("NAS100", lv, 5000.0)
+    check("X-J-N placement blocked at the cap (no orders placed)",
+          b4.client.placed == [], str(b4.client.placed))
+    check("cap-blocked pair is stood down for the day",
+          b4._day_setup_skipped.get("NAS100") is not None)
 
-    # sub-base band: two legs are inside the cap
+    # Integration: _place_orb_orders reports "cap" instead of placing.
     b5 = _make_bot()
-    b5.client.open_positions = [{"symbol": "XAUUSD", "positionId": "p1"}]
-    check("0.75x band allows a 2nd leg (cap 2, one open)",
-          b5._open_trade_cap_ok("USDJPY", "X-J-N", 4700.0) is True)
+    b5._mark_setup_admitted("XAUUSD", "xjn")
+    b5._mark_setup_admitted("USDJPY", "xjn")
+    b5.orb_levels["XAUUSD"] = {"day": "d", "high": 10.0, "low": 9.0, "range": 1.0}
+    res = b5._place_orb_orders("XAUUSD", b5.orb_levels["XAUUSD"], 5000.0)
+    check("ORB placement returns 'cap' when the day is full", res == "cap", str(res))
+    check("no ORB orders placed", b5.client.placed == [], str(b5.client.placed))
 
-    # integration: with two open legs the ORB placement path returns early
+    # Sanity: with room, a setup DOES go live and IS marked admitted.
     b6 = _make_bot()
-    b6.client.open_positions = [
-        {"symbol": "XAUUSD", "positionId": "p1"},
-        {"symbol": "USDJPY", "positionId": "p2"},
-    ]
-    b6.orb_levels["XAUUSD"] = {"day": "d", "high": 10.0, "low": 9.0, "range": 1.0}
-    b6._place_orb_orders("XAUUSD", b6.orb_levels["XAUUSD"], 5000.0)
-    check("ORB placement blocked with the book full (no orders placed)",
-          len(b6.client.placed) == 0 and not any(c[0] == "place_stop_order" for c in b6.client.calls))
-    tg_txt = " ".join(m for m in getattr(b6.tg, "sent", []))
-    check("skip is announced on Telegram", "entry skipped" in tg_txt, tg_txt[:80])
+    b6._place_day_orders("XAUUSD", lv, 5000.0)
+    check("with room, the X-J-N setup is admitted",
+          "XAUUSD|xjn" in b6._admitted_setups, str(b6._admitted_setups))
+
+    # Restart reconciliation must NOT call a cap-limited day "incomplete" —
+    # that would re-run the rollover (and re-place) on every restart.
+    b7 = _make_bot()
+    b7._mark_setup_admitted("XAUUSD", "xjn")
+    b7._mark_setup_admitted("USDJPY", "xjn")
+    check("a spent day budget reads as spent", b7._day_setup_budget_spent() is True)
+    b8 = _make_bot()
+    b8._mark_setup_admitted("XAUUSD", "xjn")
+    check("a partially-used budget does not read as spent",
+          b8._day_setup_budget_spent() is False)
+
+    c9 = FakeClient()
+    b9 = _make_bot(client=c9)
+    b9.levels["XAUUSD"] = {"day": "d", "high": 105.0, "low": 95.0,
+                           "range": 10.0, "n_bars": 288}
+    c9.open_orders = [{"id": "KEEPX", "symbol": "XAUUSD", "side": "buy",
+                       "type": "stop", "stopPrice": "105.0", "status": "Open"}]
+    b9._mark_setup_admitted("XAUUSD", "xjn")
+    b9._mark_setup_admitted("USDJPY", "xjn")
+    ok9 = b9._reconcile_broker_state()
+    check("a day already at the cap latches on restart (not 'incomplete')",
+          ok9 and b9.day_levels_computed == b9._broker_day(),
+          str(b9.day_levels_computed))
 
 
-def test_open_trade_cap_env_override():
-    print("\n§118 open-trade cap env override (0 disables):")
+def test_day_setup_cap_env_override():
+    print("\nMask31 Winner 2% setups/day cap env override (0 disables):")
     src_txt = inspect.getsource(bot)
-    check("env-tunable MAX_OPEN_TRADES", 'os.environ.get("MAX_OPEN_TRADES", "2")' in src_txt)
-    check("cap disabled via MAX_OPEN_TRADES=0 skips the check in code",
-          "if MAX_OPEN_TRADES <= 0:" in inspect.getsource(bot.XJNBot._open_trade_cap_ok))
+    check("env-tunable DAY_SETUP_CAP",
+          'os.environ.get("DAY_SETUP_CAP", "2")' in src_txt)
+    check("cap disabled via DAY_SETUP_CAP=0 skips the check in code",
+          "if DAY_SETUP_CAP <= 0:" in inspect.getsource(bot.XJNBot._day_setup_cap_ok))
+    check("the old concurrent cap constant is gone", "MAX_OPEN_TRADES" not in src_txt)
 
 
 # ===========================================================================
@@ -2202,8 +2256,8 @@ def run_all():
     test_state_roundtrip()
     test_reconcile()
     test_defenses()
-    test_open_trade_cap()
-    test_open_trade_cap_env_override()
+    test_day_setup_cap()
+    test_day_setup_cap_env_override()
     test_cli()
     test_sizing_guard_25pct()
     test_orb_xjn_slot_coexistence_and_bool_cancel()

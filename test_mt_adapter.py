@@ -202,12 +202,12 @@ def test_close_all():
 
 
 def test_count_cap_support():
-    print("adapter: §118 cap support (count comes from the bot via get_open_positions):")
+    print("adapter: open-position rows (read by the bot's management/reconciliation):")
     a = mk()
     a._mt.positions = [{"id": "p1", "symbol": "XAUUSD", "side": "buy"},
                        {"id": "p2", "symbol": "USDJPY", "side": "sell"}]
     pos = a.get_open_positions()
-    check("two TL-shaped rows for the §118 count", len(pos) == 2)
+    check("two TL-shaped open-position rows", len(pos) == 2)
 
 
 def test_fail_closed():

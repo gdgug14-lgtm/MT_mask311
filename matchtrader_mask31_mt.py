@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """
-GOAT Funded Trader — MASK31 @ ORB 0.25× + X-J-N 25%-TP1 EXIT Live Bot (TradeLocker)
+Mask31 Winner 2% — live Match-Trader bot (FundingPips 2-Step Pro evaluation)
 ═══════════════════════════════════════════════════════════════════════════════
-Platform   : TradeLocker REST API (demo/live)
-Instruments: XAUUSD + USDJPY + NAS100 (one $5,000 GOAT account, 3 concurrent)
-Strategy   : MASK31 @ ORB-0.25× on TOP of the NEW §78 X-J-N winner (RESULTS.md
-             §§78–79; this exact cell = §79 K3):
+Platform   : Match-Trader (FundingPips) via mt_adapter.MTAdapter
+Instruments: XAUUSD + USDJPY + NAS100 (X-J-N) + XAUUSD + USDJPY (ORB)
+Strategy   : **Mask31 Winner 2%** (2026-09-27) — the plain Mask31 winner-A book:
 
              [X-J-N slot — NEW 25%-TP1 exit structure]
                BUY STOP  at prior day's high / SELL STOP at prior day's low
@@ -21,18 +20,23 @@ Strategy   : MASK31 @ ORB-0.25× on TOP of the NEW §78 X-J-N winner (RESULTS.md
                ORB risk = ORB_RISK_MULT × the 2.0% X-J-N risk per trade.
                (This file: ORB_RISK_MULT = 0.25)
 
-             Risk: 2.0% of $5,000 per X-J-N trade (constant notional);
-             Dynamic multiplier by balance (0.25/0.50/0.75/1.00/1.25/1.50×)
-             Daily-DD lock: at −4% day P&L (−$5 buffer) close ALL + stop for the day
-GOAT rules : Step1 +8% ($400) | Step2 +6% ($300) | Hard floor −10% ($4,500)
-             Daily DD −4% of day-open balance | valid day ≥ $25, ≥ 3 per step
-             Day boundary: server date (UTC+3) — same as the reference bot
+             Day cap : at most DAY_SETUP_CAP = 2 SETUPS per broker day, in the
+               funding engine's admission order (XAUUSD/USDJPY/NAS100 X-J-N,
+               then ORB XAUUSD, ORB USDJPY). NOT a concurrency cap: the book
+               holds overlapping positions by design and the daily-DD firewall
+               (not a trade-count cap) bounds the day's loss.
+             Risk    : RISK_PCT = 2.0% of $5,000 per X-J-N leg (dynamic
+                       multiplier by balance: 0.25/0.50/0.75/1.00×).
+             No ATR gate (removed 2026-09-27 — it is HARMFUL on the pass-window
+             metric this strategy is selected on: RESULTS.md §§130/131/132).
+FP rules   : Step1 +6% ($300) | Step2 +6% ($300) | static floor 6% ($4,700)
+             Daily DD 3% of day-open balance | valid day = a trade opened AND
+             closed, >= 2 per step | Day boundary: server date (UTC+3)
+             Daily-DD lock: at −3% day P&L + 0.5% ($25) buffer, close ALL + stop
 
-Backtest   : XJN25 + ORB@0.25× (locked-OOS §79 common schedule, TradeLocker tape) = 80.8% pass /
-             3.1% fail (13 floors of 422 windows). The ORB leg lifts the new
-             25%-TP1 winner's pass but adds fail tail — full accounting in
-             RESULTS.md §79 (K3). §78 winner alone: 74.6% pass / 1.4% fail.
-             Full spec: ../../X-J-N.md + RESULTS.md §§67–79.
+Backtest   : 90.0% of OOS 60-day pass windows (TRAIN 63.6%) on ideal fills;
+             §132 shows that is a clean-fill CEILING — ≈70–80% at realistic
+             $10–15/event flatten slippage. Full accounting: RESULTS.md §§131–133.
 
 Usage:
   python3 matchtrader_mask31_mt.py --test   # OFFLINE unit tests (NO broker/orders)
@@ -44,8 +48,8 @@ Platform: Match-Trader (FundingPips) via mt_adapter.MTAdapter — the TradeLocke
 client was swapped for the adapter; the bot body is byte-equivalent.
 Credentials: baked mt_credentials.DEFAULTS (env MATCHTRADER_* still wins).
 Env vars:
-  MAX_OPEN_TRADES   = 2 (0 disables the §118 cap)
-  MAX_COMMITTED_RISK_USD (unused by default; the count cap governs)
+  DAY_SETUP_CAP     = 2 (0 disables the Mask31 Winner 2% setups/day cap)
+  MAX_COMMITTED_RISK_USD (unused by default; the setups/day cap governs)
   BOT_STATE_DIR     = state directory (Railway volume)
   BOT_MOOD          = 1 (Phase 1 eval — the MT default) / 2 / 3
   TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID (optional; baked defaults exist)
@@ -278,11 +282,12 @@ ORB_MAX_TRADES    = 3                 # max ORB fills/day/pair (mx3)
 # Dynamic-risk multiplier table (applied per trade, scaled to account size).
 # It preserves the validated $5K cutoffs exactly: 4700/4850/5000/5100/5250.
 def risk_multiplier(balance: float) -> float:
-    """§120 RE-FIT (FP 2 Step Pro + zero-breach math, RESULTS.md §120): the
-    de-risk half of the old table is kept, the risk-on half is CAPPED at 1.0.
-    Under FP's 3% daily line ($150), two 1.25x legs = $156.25 worst day —
-    a breach at zero slippage — and two 1.0x legs = $125 stay under the
-    $130 guard. The 1.25x/1.5x bands are therefore removed entirely."""
+    """Mask31 Winner 2% (§120 RE-FIT + §131/§133): the de-risk half of the old
+    table is kept (0.25/0.50/0.75 below the $5,000 base, so a drawdown trades
+    smaller), the risk-on half is CAPPED at 1.0. There is NO 1.25x/1.5x band.
+    The block that bounds a bad DAY is the daily-DD firewall (3% line + 0.5%
+    lock buffer) — see §131.4: the strategy holds overlapping positions by
+    design, so a leg-count cap is not the protection."""
     ratio = balance / ACCOUNT_SIZE
     if ratio < 0.94: return 0.25         # protect the 94% static floor
     if ratio < 0.97: return 0.50
@@ -290,21 +295,32 @@ def risk_multiplier(balance: float) -> float:
     return 1.00                          # capped: no 1.25x / 1.5x risk-on bands
 
 
-# ── §118 open-trade cap (user 2026-09-24: "zero daily-DD breaches by construction") ──
-# Max trades OPEN at the same time across BOTH slots (X-J-N + ORB). While the
-# 1.5x risk-on band is active only ONE trade may be open. Set 0 to disable.
-# Math (RESULTS.md §118.1): 2 legs @1.25x worst day = $156.25 — under the firm's
-# $200 line even with a +25% correlated slip; 3 legs is a breach at zero slip.
-MAX_OPEN_TRADES = int(os.environ.get("MAX_OPEN_TRADES", "2"))
+# ── Mask31 Winner 2%: the setups-per-day cap (replaces the old §118
+#    concurrent-open-trade cap) ──────────────────────────────────────────────
+# The validated book admits at most DAY_SETUP_CAP SETUPS per day, in the
+# funding engine's own admission order (`nyrange_fp.ORDER`): X-J-N XAUUSD,
+# X-J-N USDJPY, X-J-N NAS100, then ORB XAUUSD, ORB USDJPY. A "setup" is one
+# (pair, slot) bracket — whole setups are admitted or dropped.
+#
+# This is NOT a cap on how many positions are OPEN at once. The book
+# deliberately holds overlapping positions (§131.4: the daily-DD firewall, not
+# a concurrency cap, is what bounds the day's loss), and its pass-window edge
+# was measured WITH that overlap. Cap the day's setups here; let the firewall
+# bound the day's dollars. Set DAY_SETUP_CAP=0 to disable.
+# The admission order is the bot's own iteration order — COMBO_PAIRS
+# (XAUUSD, USDJPY, NAS100) at the X-J-N rollover, then ORB_PAIRS (XAUUSD,
+# USDJPY) once the opening range locks — which IS `nyrange_fp.ORDER`.
+DAY_SETUP_CAP = int(os.environ.get("DAY_SETUP_CAP", "2"))
 
 # ── GOAT challenge rules ──────────────────────────────────────────────────
 # §120 RE-FIT: FundingPips 2 Step Pro daily DD = 3% of the higher of the
 # day's opening balance/equity (floating counts, resets 00:00 UTC+3).
 GOAT_DAILY_DD_PCT    = 0.03
-# $20 FLAT buffer (§120, user-set): the daily-DD lock fires at day P&L <=
-# -3%*day_open + $20, i.e. -$130 on a $5,000 day-open balance — $20 of real
-# headroom before the firm's -$150 (3%) line.
-GOAT_DAILY_DD_BUFFER = 20.0
+# 0.5% buffer = the harness's `lock_buffer` (Mask31 Winner 2%: 0.5% of the
+# account = $25 on a $5,000 account). The daily-DD lock fires at day P&L <=
+# -3%*day_open + buffer, i.e. -$125 — $25 of real headroom before the firm's
+# -$150 (3%) line.
+GOAT_DAILY_DD_BUFFER = CHALLENGE_INITIAL_BALANCE * 0.005
 # Stop the evaluation with a small realised-P&L cushion rather than leaving a
 # passed account exposed while a runner waits for its normal exit.
 EVALUATION_EXIT_BUFFER = ACCOUNT_SIZE * 0.001  # 0.1% cushion ($5 on 5K)
@@ -1330,6 +1346,11 @@ class XJNBot:
         # disabled slot, open position, twins) — a restart-adopted partial day
         # must not "repair" those back into trading.
         self._day_setup_skipped: Dict[str, date] = {}
+        # Mask31 Winner 2%: the setups admitted TODAY, per broker day, in
+        # admission order (keys "PAIR|slot"). Capped by DAY_SETUP_CAP. Persisted
+        # so a restart mid-day cannot re-admit a pair and blow the cap.
+        self._admitted_day: Optional[date] = None
+        self._admitted_setups: List[str] = []
         # Per-pair backoff for completing a day whose setup a restart adopted
         # only partially (bounded by the entry cutoff).
         self._repair_next_at: Dict[str, float] = {}
@@ -1366,43 +1387,66 @@ class XJNBot:
             return True   # no measurement → let the broker reject if it wants
         return (per_lot * lots) <= max(balance, CHALLENGE_INITIAL_BALANCE) * MARGIN_BUDGET_FRAC
 
-    # ── §118 open-trade cap ──
-    def _open_trade_count(self) -> int:
-        """How many trades are OPEN right now, across BOTH slots (X-J-N + ORB).
-        Counts broker state, not memory, so restarts/adoptions cannot hide a leg.
-        Fail-closed: if the broker query fails, report the cap as reached (a
-        false 'full' skips an entry — safe; a false 'empty' doubles the book)."""
-        try:
-            positions = self.client.get_open_positions()
-        except Exception:
-            positions = None
-        if positions is None:
-            return MAX_OPEN_TRADES if MAX_OPEN_TRADES > 0 else 0
-        ours = 0
-        for row in positions or []:
-            if self._match_pair(row):
-                ours += 1
-        return ours
+    # ── Mask31 Winner 2%: the setups-per-day cap ──
+    def _ensure_setup_bookkeeping(self):
+        """Guarantee the admitted-setup structures exist (old state files and
+        hand-built bots predate the Mask31 Winner 2% cap)."""
+        if not isinstance(getattr(self, "_admitted_setups", None), list):
+            self._admitted_setups = []
+        if not hasattr(self, "_admitted_day"):
+            self._admitted_day = None
 
-    def _open_trade_cap_ok(self, pair: str, slot: str, balance: float) -> bool:
-        """True when placing one more leg keeps the book inside §118/§120:
-        total open < MAX_OPEN_TRADES. (§120: the 1.5x solo-trade special case
-        is gone — the band table itself is capped at 1.0x.)
-        MAX_OPEN_TRADES=0 disables the cap."""
-        if MAX_OPEN_TRADES <= 0:
+    def _day_setup_cap_ok(self, pair: str, slot: str, balance: float) -> bool:
+        """True when admitting one more (pair, slot) setup keeps the broker day
+        inside DAY_SETUP_CAP — the validated book's cap (nyrange_fp.ORDER).
+
+        Counts SETUPS ADMITTED today, not positions open right now: a setup once
+        admitted stays spent for the day even after its trade closes (the
+        strategy's own admission rule). A (pair, slot) already admitted today is
+        never re-counted, so a restart or a repair pass cannot burn a second
+        slot. DAY_SETUP_CAP=0 disables the cap."""
+        if DAY_SETUP_CAP <= 0:
             return True
-        open_n = self._open_trade_count()
-        limit = MAX_OPEN_TRADES
-        if open_n >= limit:
+        self._ensure_setup_bookkeeping()
+        day = self._broker_day()
+        if self._admitted_day != day:
+            self._admitted_day = day
+            self._admitted_setups = []
+        key = f"{pair}|{str(slot).lower()}"
+        if key in self._admitted_setups:
+            return True
+        if len(self._admitted_setups) >= DAY_SETUP_CAP:
             self.log.warning(
-                f"[{pair}] {slot} open-trade cap: {open_n} open >= limit {limit} "
-                f"(band {risk_multiplier(balance)}x, MAX_OPEN_TRADES={MAX_OPEN_TRADES}) "
-                f"— skipping entry (§118)")
+                f"[{pair}] {slot} day-setup cap: {len(self._admitted_setups)} "
+                f"admitted >= limit {DAY_SETUP_CAP} today "
+                f"({', '.join(self._admitted_setups)}) — skipping entry "
+                f"(Mask31 Winner 2%)")
             self.tg.send(
-                f"⛔ {pair}: {slot} entry skipped — {open_n} trade(s) already open "
-                f"(cap {limit} at the {risk_multiplier(balance)}x band)")
+                f"⛔ {pair}: {slot} entry skipped — {len(self._admitted_setups)}"
+                f"/{DAY_SETUP_CAP} setups already admitted today")
             return False
         return True
+
+    def _mark_setup_admitted(self, pair: str, slot: str) -> None:
+        """Record that (pair, slot) went live today, consuming one day slot."""
+        self._ensure_setup_bookkeeping()
+        day = self._broker_day()
+        if self._admitted_day != day:
+            self._admitted_day = day
+            self._admitted_setups = []
+        key = f"{pair}|{str(slot).lower()}"
+        if key not in self._admitted_setups:
+            self._admitted_setups.append(key)
+
+    def _day_setup_budget_spent(self) -> bool:
+        """True when today's setups/day budget is already used up — the pairs
+        the rollover has not touched are then stood down BY DESIGN, not missing
+        (so restart reconciliation must not call the day 'incomplete')."""
+        if DAY_SETUP_CAP <= 0:
+            return False
+        self._ensure_setup_bookkeeping()
+        return (self._admitted_day == self._broker_day()
+                and len(self._admitted_setups) >= DAY_SETUP_CAP)
 
     # ── Persistence ──
     @property
@@ -1424,6 +1468,8 @@ class XJNBot:
             "trades":              self.trades,
             "last_bar_time":       self.last_bar_time,
             "loss_streak":         self.loss_streak,
+            "admitted_day":        self._admitted_day.isoformat() if getattr(self, "_admitted_day", None) else None,
+            "admitted_setups":     list(getattr(self, "_admitted_setups", []) or []),
             "orb_levels":          {p: (l if l is None else {k: (v.isoformat() if hasattr(v, "isoformat") else v)
                                                              for k, v in l.items()})
                                      for p, l in self.orb_levels.items()},
@@ -1473,6 +1519,13 @@ class XJNBot:
             for p, v in (payload.get("loss_streak") or {}).items():
                 if p in self.loss_streak:
                     self.loss_streak[p] = int(v)
+            _ad = payload.get("admitted_day")
+            try:
+                self._admitted_day = date.fromisoformat(_ad) if _ad else None
+            except (TypeError, ValueError):
+                self._admitted_day = None
+            _aset = payload.get("admitted_setups")
+            self._admitted_setups = [str(k) for k in _aset] if isinstance(_aset, list) else []
             for p, l in (payload.get("orb_levels") or {}).items():
                 if p in self.orb_levels and l is not None:
                     self.orb_levels[p] = l
@@ -1568,6 +1621,7 @@ class XJNBot:
             self._day_setup_skipped = {}
         if not isinstance(getattr(self, "_repair_next_at", None), dict):
             self._repair_next_at = {}
+        self._ensure_setup_bookkeeping()
 
     # ── Broker-readable stop price ──
     def _protective_stop_price(self, position_id, positions=None, orders=None,
@@ -2023,8 +2077,13 @@ class XJNBot:
                     or (self.trades.get(p) or {}).get("open")
                     or p in pairs_in_history):
                 covered.add(p)
+        # Mask31 Winner 2%: once the day's setup budget is spent the pairs the
+        # rollover never touched are stood down by design — do NOT report them
+        # as an incomplete day (that would re-run the rollover every restart).
+        cap_spent = self._day_setup_budget_spent()
         incomplete = [p for p in self.combo
-                      if p not in covered and slot_enabled("xjn", p)]
+                      if p not in covered and slot_enabled("xjn", p)
+                      and not cap_spent]
         if (self._broker_day() == self.day_levels_computed
                 or (covered and not incomplete)):
             self.day_levels_computed = self._broker_day()
@@ -2285,8 +2344,6 @@ class XJNBot:
         if lots <= 0:
             self.log.warning(f"[{pair}] lot size 0 — skipping orders")
             return
-        if not self._open_trade_cap_ok(pair, "X-J-N", balance):
-            return
         if not self._margin_ok(pair, lots, balance):
             self.log.warning(f"[{pair}] margin guard: {lots} lots would exceed the "
                              f"{MARGIN_BUDGET_FRAC:.0%} margin budget — skipping orders")
@@ -2328,6 +2385,13 @@ class XJNBot:
                 self.tg.send(f"⏭️ {pair}: today's levels already broken — no "
                              f"late entry placed")
                 return
+        # Mask31 Winner 2%: admit at most DAY_SETUP_CAP setups per broker day,
+        # in the funding engine's admission order. Once the day is full this
+        # pair is stood down (matching the strategy, which simply never admits
+        # it) — record it so a restart's repair pass does not try again.
+        if not self._day_setup_cap_ok(pair, "xjn", balance):
+            self._day_setup_skipped[pair] = self._broker_day()
+            return
         # BUY STOP at prior high, SELL STOP at prior low. SL/TP are attached
         # AFTER the fill (fill price unknown until then) — see _arm_position.
         ok_l = ok_s = None
@@ -2338,6 +2402,8 @@ class XJNBot:
         if "short" in sides:
             ok_s, id_s = self.client.place_stop_order(pair, "sell", lots, lv["low"])
             self.pending_orders[pair]["short"] = id_s if ok_s else ""
+        if ok_l or ok_s:
+            self._mark_setup_admitted(pair, "xjn")
         parts = []
         if "long" in sides:
             parts.append(f"BUY STOP @ {lv['high']:.2f} "
@@ -2432,8 +2498,8 @@ class XJNBot:
         if lots <= 0:
             self.log.warning(f"[{pair}] ORB lot size 0 — skipping orders")
             return
-        if not self._open_trade_cap_ok(pair, "ORB", balance):
-            return
+        if not self._day_setup_cap_ok(pair, "orb", balance):
+            return "cap"
         if not self._margin_ok(pair, lots, balance):
             self.log.warning(f"[{pair}] ORB margin guard: {lots} lots exceed the "
                              f"{MARGIN_BUDGET_FRAC:.0%} margin budget — skipping")
@@ -2447,6 +2513,8 @@ class XJNBot:
         if "short" in sides:
             ok_s, id_s = self.client.place_stop_order(pair, "sell", lots, lv["low"])
             self.orb_pending_orders[pair]["short"] = id_s if ok_s else ""
+        if ok_l or ok_s:
+            self._mark_setup_admitted(pair, "orb")
         parts = []
         if "long" in sides:
             parts.append(f"BUY STOP @ {lv['high']:.2f} "
@@ -2463,6 +2531,7 @@ class XJNBot:
             f"🛎 {pair} ORB orders placed\n"
             f"Range H {lv['high']:.2f} / L {lv['low']:.2f} | width {lv['range']:.2f}\n"
             f"{placed_txt} | lots {lots}")
+        return "placed"
 
     def _orb_day_setup(self, balance) -> bool:
         """Per PAIR and per SIDE: once the opening range locks (~02:00 UTC),
@@ -2536,8 +2605,12 @@ class XJNBot:
                 self.log.info(f"[{p}] ORB entry cutoff (16:30 ET) passed — no ORB orders")
                 continue
             ran = True
-            self._place_orb_orders(p, lv, balance, sides=tuple(sides))
-            if all(self.orb_pending_orders[p][d] for d in sides):
+            result = self._place_orb_orders(p, lv, balance, sides=tuple(sides))
+            if result == "cap":
+                # The day's setup budget is spent — latch the pair so it does
+                # not retry every loop (Mask31 Winner 2%).
+                self.orb_day_computed[p] = today_utc
+            elif all(self.orb_pending_orders[p][d] for d in sides):
                 self.orb_day_computed[p] = today_utc
             else:
                 self.log.warning(f"[{p}] ORB placement incomplete — will retry next loop")
