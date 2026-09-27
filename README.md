@@ -2,6 +2,20 @@
 
 Same strategy, same rules, same guards — different platform API.
 
+## ⚙️ Strategy version: **Mask31 Winner 2%** (2026-09-27)
+
+The core strategy was re-fit to **Mask31 Winner 2%**: the plain Mask31 winner-A
+book at **2.0% per leg** (was 1.25%), with the **§123 pct70 ATR gate REMOVED**
+(`atr_gate.py` + `test_atr_gate.py` deleted, both call sites and the per-day
+cache dropped). The gate was measured HARMFUL on the pass-window metric that the
+strategy is selected on: it cut 68-78% of the legs and turned PASS windows into
+TIMEOUTs, taking Mask31 from **70.0% → 40.0%** of OOS 60-day windows
+(RESULTS.md §§130/131/132). ORB sizing is unchanged at `ORB_RISK_MULT = 0.25`.
+
+⚠️ The 2.0% number is a **clean-fill ceiling**. Under the §132 gap/slippage
+stress the pass rate falls to ≈70-80% at realistic flatten slippage ($10-15 per
+lock event on a $5,000 account) — see RESULTS.md §132 before raising risk again.
+
 - Bot: `matchtrader_mask31_mt.py` (X-J-N 3-pair slot + ORB 0.25x slot, 25%-TP1
   exit, day ownership, twin defenses, skip-2, 16:30-ET cutoff, 20:55 EOD flatten,
   Goat-guard phases, dynamic risk bands 0.25x-1.5x)
@@ -15,8 +29,8 @@ Same strategy, same rules, same guards — different platform API.
   credentials — this repo must stay PRIVATE. They are also in git history
   (`e720d32`, `ec2fc29`), so deleting the file does not remove them: ROTATE if ever
   exposed.
-- Tests: `python3 test_mask31_mt.py` (312 checks) + `python3 test_atr_gate.py` (35)
-  + `python3 test_mt_adapter.py` (32) — 379 checks, all offline
+- Tests: `python3 test_mask31_mt.py` (267 checks) + `python3 test_mt_adapter.py`
+  (32) — 299 checks, all offline (`test_atr_gate.py` went with `atr_gate.py`)
 - Preflight: `python3 mt_preflight.py --no-trade` (READ-ONLY: auth/specs/candles/
   quotes). Without `--no-trade` it ALSO places a tiny 0.01-lot stop + a market
   probe — never point that at an account you are not happy to trade.
@@ -38,7 +52,6 @@ and answers `403 / "Just a moment..."` to a plain `requests` handshake from a
 datacenter IP. The client falls back to `requests` if the import fails, but on
 Railway that fallback is exactly the crash-loop this dependency prevents (§126).
 
-Optional: `BOT_MOOD=1` (already the default), `ATR_GATE=0` (roll the §123 ATR gate
-back off), `MAX_OPEN_TRADES`, `ACCOUNT_SIZE`, and `ENABLE_XJN_<PAIR>` /
-`ENABLE_ORB_<PAIR>` to stand a single slot down. Boot log line 2 prints the
+Optional: `BOT_MOOD=1` (already the default), `MAX_OPEN_TRADES`, `ACCOUNT_SIZE`,
+and `ENABLE_XJN_<PAIR>` / `ENABLE_ORB_<PAIR>` to stand a single slot down. Boot log line 2 prints the
 resolved `State dir:` so the mount can be verified.

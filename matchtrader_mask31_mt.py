@@ -18,10 +18,10 @@ Strategy   : MASK31 @ ORB-0.25× on TOP of the NEW §78 X-J-N winner (RESULTS.md
                the range locks (~02:00 UTC), max ORB_MAX_TRADES fills/day
                stop = 1.0 × range, single TP at +2R, stop-first exits,
                EOD flatten, 16:30-ET cutoff (same as X-J-N).
-               ORB risk = ORB_RISK_MULT × the 1.25% X-J-N risk per trade.
+               ORB risk = ORB_RISK_MULT × the 2.0% X-J-N risk per trade.
                (This file: ORB_RISK_MULT = 0.25)
 
-             Risk: 1.25% of $5,000 per X-J-N trade (constant notional);
+             Risk: 2.0% of $5,000 per X-J-N trade (constant notional);
              Dynamic multiplier by balance (0.25/0.50/0.75/1.00/1.25/1.50×)
              Daily-DD lock: at −4% day P&L (−$5 buffer) close ALL + stop for the day
 GOAT rules : Step1 +8% ($400) | Step2 +6% ($300) | Hard floor −10% ($4,500)
@@ -72,11 +72,6 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 import pytz
-
-# §123 — the pct70 ATR(10) volatility gate (local module, stdlib only): a pair
-# places orders only on a day whose opening ATR(10) is at or above the 70th
-# percentile of its own trailing 60 daily opening readings. See atr_gate.py.
-import atr_gate
 
 
 # ===========================================================================
@@ -245,7 +240,13 @@ MARGIN_BUDGET_FRAC = 0.75
 
 # ── Strategy parameters (LOCKED from the backtest — see X-J-N.md) ─────────
 CHALLENGE_INITIAL_BALANCE = ACCOUNT_SIZE
-RISK_PCT            = 0.0125           # 1.25% of configured account size
+RISK_PCT            = 0.02             # 2.0% of configured account size
+                                       # ── Mask31 Winner 2% (2026-09-27): §131/§132 picked
+                                       # the Mask31 winner-A book at 2.0%/leg. OOS 60-day
+                                       # pass windows 70.0% (1.25%) -> 90.0% (2.0%) ideal
+                                       # fill. See RESULTS.md §132 for the DEPENDENCY:
+                                       # the 90% is a clean-fill ceiling; at realistic
+                                       # ~$10-15 flatten slippage it is ~70-80%.
 STOP_FRAC           = 0.15             # stop_dist = 0.15 × prior-day range (tight)
 TP1_FRAC            = 1.0              # TP1 at +1R — close 25% here (bank 1R)
 TP2_FRAC            = 3.0              # TP2 at +3R — close the remaining 75% runner
@@ -267,7 +268,7 @@ DAILY_CAP_DOLLARS   = 0.0              # DISABLED — the daily-DD lock handles 
 # pairs where it is strong (XAU, USDJPY) as a SECOND slot per pair. NAS100 is
 # deliberately excluded — §67/§69-70 showed the ORB has no edge on NAS and
 # only adds fail tail. ORB legs are sized at ORB_RISK_MULT × the X-J-N risk.
-ORB_RISK_MULT     = 0.25              # 0.25× of the 1.25% X-J-N risk per ORB trade
+ORB_RISK_MULT     = 0.25              # 0.25× of the 2.0% X-J-N risk per ORB trade
 ORB_BARS          = 24                # opening range = first 24 M5 bars of the UTC day (00:00→01:55)
 ORB_START_MIN     = 0                 # range starts at 00:00 UTC
 ORB_STOP_FRAC     = 1.0               # ORB stop = 1.0 × opening-range width (sf1.0)
@@ -309,18 +310,12 @@ GOAT_DAILY_DD_BUFFER = 20.0
 EVALUATION_EXIT_BUFFER = ACCOUNT_SIZE * 0.001  # 0.1% cushion ($5 on 5K)
 BROKER_TZ = pytz.timezone("Etc/GMT-3") # same convention as the reference bot
 
-# ── §123 ATR(10) volatility gate ───────────────────────────────────────────
-# The gate needs ~60 broker days of M5 history, so it asks for far more bars
-# than the 2,000 the prior-day level calculation uses. Measured against the
-# venue on 2026-09-24: the reply is hard-capped near 90 calendar days
-# (~64-65 broker days), so this request is always satisfied in full — asking
-# for 200 or 400 days returns the identical set.
-ATR_GATE_CANDLES = 30000
-# A "defer" is re-tested at most this often (measured on the gate's own clock,
-# utc_now). The ORB path polls every 3 s and re-runs the gate whenever its
-# placement is incomplete, so without this a failing ORB placement would
-# re-fetch ~17.5k bars every 3 seconds.
-ATR_GATE_RECHECK_SEC = 60.0
+# ── §123 ATR(10) volatility gate — REMOVED (Mask31 Winner 2%, 2026-09-27) ──
+# The pct70 gate is GONE from this bot. §§130/131/132 measured it HARMFUL on the
+# metric the strategy is selected on (pass windows): it converts PASS windows
+# into TIMEOUTs by cutting 68-78% of the legs, taking Mask31 from 70.0% to 40.0%
+# of OOS 60-day windows. Mask31 Winner 2% = the PLAIN winner-A book, NO gate.
+# `atr_gate.py` and its tests were deleted with it.
 
 LOOP_INTERVAL_SEC    = 3               # 3-s poll (tight daily-DD watch; user-set 2026-09-24).
                                        # Signals still act at M5 boundaries — the loop only
@@ -1072,22 +1067,6 @@ def _sync_balance_from_broker(client, log, guard):
 # SECTION E: X-J-N SIGNAL + SIZING
 # ===========================================================================
 
-def _atr_gate_rows(df) -> List[Dict]:
-    """M5 DataFrame → the dict rows ``atr_gate.opening_atr_series`` expects.
-
-    Kept here rather than in atr_gate so that module stays dependency-free
-    (it never imports pandas).
-    """
-    if df is None or len(df) == 0:
-        return []
-    try:
-        return [{"time": t, "high": h, "low": l, "close": c}
-                for t, h, l, c in zip(df["time"], df["high"], df["low"],
-                                      df["close"])]
-    except (KeyError, TypeError):
-        return []
-
-
 def prior_day_levels(df: pd.DataFrame, broker_tz, now: datetime) -> Optional[Dict]:
     """From M5 candles (UTC), compute the prior trading day's high/low.
 
@@ -1275,7 +1254,7 @@ def compute_lot_size(symbol: str, stop_dist: float, balance: float) -> float:
 
 def compute_orb_lot_size(symbol: str, stop_dist: float, balance: float) -> float:
     """ORB sizing: the X-J-N constant-notional formula scaled by ORB_RISK_MULT
-    (0.5×/0.25× of the 1.25% risk — the de-risked ORB leg of Mask31)."""
+    (0.5×/0.25× of the 2.0% risk — the de-risked ORB leg of Mask31)."""
     risk_d = CHALLENGE_INITIAL_BALANCE * RISK_PCT * risk_multiplier(balance) \
         * ORB_RISK_MULT
     stop_pips = stop_dist / PIP_SIZE[symbol]
@@ -1354,16 +1333,6 @@ class XJNBot:
         # Per-pair backoff for completing a day whose setup a restart adopted
         # only partially (bounded by the entry cutoff).
         self._repair_next_at: Dict[str, float] = {}
-        # §123 ATR(10) volatility gate — env-driven, logged at startup so the
-        # deployed configuration is provable from the boot log.
-        self.atr_gate_cfg: Dict = atr_gate.config_from_env()
-        self.log.info(atr_gate.describe(self.atr_gate_cfg))
-        # pair -> (broker day, decision, reason, next retry). One candle fetch
-        # per pair per day; a defer retries no more often than ATR_GATE_RECHECK_SEC.
-        # The retry timestamp uses utc_now() — the SAME clock the gate uses to
-        # decide whether today's first bar exists — so the two can never drift
-        # apart, and the behaviour is testable by moving one clock.
-        self._atr_gate_cache: Dict[str, Tuple[date, str, str, datetime]] = {}
 
     # ── Broker specs (all REAL, fetched live) ──
     def _fetch_specs(self):
@@ -2100,71 +2069,6 @@ class XJNBot:
     def _broker_day(self) -> date:
         return self.guard.get_server_date()
 
-    def _atr_gate_config(self) -> Dict:
-        """The §123 gate's config, read from the environment once per process."""
-        cfg = getattr(self, "atr_gate_cfg", None)
-        if not isinstance(cfg, dict):
-            cfg = atr_gate.config_from_env()
-            self.atr_gate_cfg = cfg
-            self.log.info(atr_gate.describe(cfg))
-        return cfg
-
-    def _atr_gate(self, pair: str) -> Tuple[str, str]:
-        """§123 — the pct70 ATR(10) volatility gate for ONE pair.
-
-        Returns ``("ok"|"defer"|"skip", reason)``. The pair trades only when
-        its ATR(10), read at the broker day's FIRST bar, is at or above the 70th
-        percentile of its own trailing 60 daily opening readings; otherwise BOTH
-        of its slots stand down for the day. Measured on the §122 harness: OOS
-        funded rate 52.9% -> 77.8% at E[days] 59.1 -> 44.8; TRAIN 29.9% -> 38.8%.
-
-        "defer" is NOT "skip", and conflating them is the whole hazard here.
-        This bot rolls the day over at 21:00:00 UTC, but the broker day's first
-        M5 bar only closes at 21:05 — so at rollover time today's reading does
-        not exist yet. Reading the PREVIOUS day's instead flips 4.5-22.7% of
-        daily decisions, and latching "not readable" as a skip would silently
-        stand every pair down EVERY day. So "defer" leaves the pair unlatched
-        and lets the existing setup-repair path retry it minutes later.
-
-        Fetches its own candles, so it behaves identically from the rollover and
-        from the restart-repair path. Fail-closed: no candles, or too little
-        history, or a failing gate means the pair does not trade.
-        """
-        cfg = self._atr_gate_config()
-        if not cfg.get("enabled", True):
-            return "ok", "gate off"
-        day = self._broker_day()
-        # One evaluation per pair per broker day. The ORB slot re-runs this on
-        # every loop while its placement is incomplete, so caching keeps that to
-        # a single deep candle fetch; a defer re-tests after a short TTL.
-        cache = getattr(self, "_atr_gate_cache", None)
-        if not isinstance(cache, dict):
-            cache = self._atr_gate_cache = {}
-        hit = cache.get(pair)
-        if hit and hit[0] == day and (hit[1] != "defer" or utc_now() < hit[3]):
-            return hit[1], hit[2]
-        rows = _atr_gate_rows(self.client.get_candles_ml(pair, 5, ATR_GATE_CANDLES))
-        if not rows:
-            decision, reason = "defer", "ATR gate: candles unavailable"
-        else:
-            series = atr_gate.opening_atr_series(rows, cfg["n"])
-            if not atr_gate.day_is_readable(series, day):
-                if len(series) >= int(cfg.get("min_obs", 20)):
-                    # History is fine; today's first bar has not closed yet.
-                    decision = "defer"
-                    reason = "ATR gate: today's first M5 bar has not closed yet"
-                else:
-                    # A data problem, not a timing one: say so loudly and latch.
-                    decision = "skip"
-                    reason = (f"ATR gate: only {len(series)} broker days of history "
-                              f"— fail closed")
-            else:
-                keep, why = atr_gate.decide_series(series, day, cfg)
-                decision, reason = ("ok" if keep else "skip"), f"ATR gate: {why}"
-        cache[pair] = (day, decision, reason,
-                       utc_now() + timedelta(seconds=ATR_GATE_RECHECK_SEC))
-        return decision, reason
-
     def _day_rollover(self, balance) -> bool:
         """On a new broker day: compute prior-day levels, place stop orders.
 
@@ -2334,17 +2238,6 @@ class XJNBot:
         return bool(repaired)
 
     def _place_day_orders(self, pair, lv, balance):
-        # §123 ATR gate, evaluated HERE rather than only in _day_rollover so the
-        # restart-repair path can never place a pair the gate turned down.
-        gate, gate_reason = self._atr_gate(pair)
-        if gate == "skip":
-            self._day_setup_skipped[pair] = self._broker_day()
-            self.log.info(f"[{pair}] {gate_reason} — standing down today")
-            self.tg.send(f"\u23f8\ufe0f {pair} {gate_reason} — no entries today")
-            return
-        if gate == "defer":
-            self.log.info(f"[{pair}] {gate_reason} — will retry")
-            return
         if getattr(self, "_goat_guard_block", False):
             self.log.warning(f"[{pair}] Goat Guard block — no new X-J-N entries")
             return
@@ -2641,16 +2534,6 @@ class XJNBot:
                 continue
             if cutoff_passed:
                 self.log.info(f"[{p}] ORB entry cutoff (16:30 ET) passed — no ORB orders")
-                continue
-            # §123 the gate is per PAIR, so it governs the ORB slot too (§122
-            # dropped every leg of a pair-day that failed it).
-            gate, gate_reason = self._atr_gate(p)
-            if gate == "skip":
-                self.log.info(f"[{p}] ORB {gate_reason} — no ORB today")
-                self.orb_day_computed[p] = today_utc
-                continue
-            if gate == "defer":
-                self.log.debug(f"[{p}] ORB {gate_reason} — retrying next loop")
                 continue
             ran = True
             self._place_orb_orders(p, lv, balance, sides=tuple(sides))

@@ -210,15 +210,6 @@ class FakeClient:
         return row.get("symbol") == symbol or row.get("pair") == symbol
 
 
-# §123 the ATR(10) volatility gate is ON in production (RESULTS.md §123). The
-# placement tests below are about day ownership / slot coexistence / restart
-# repair, not about volatility, and their fake clients carry no multi-day candle
-# history — so they run with the gate OFF. test_atr_gate() covers the gate
-# itself INCLUDING the shipped defaults, so this cannot hide a regression in the
-# live configuration.
-GATE_OFF = {"enabled": False, "pct": 70.0, "n": 10, "lookback": 60, "min_obs": 20}
-
-
 def _make_bot(tg=None, client=None):
     """Build an XJNBot WITHOUT __init__ side effects (no auth/specs/TG thread)."""
     b = bot.XJNBot.__new__(bot.XJNBot)
@@ -257,8 +248,6 @@ def _make_bot(tg=None, client=None):
     b._orb_twins_symbols = set()
     b._save_state = lambda: None
     b._margin_ok = lambda *a, **k: True
-    b.atr_gate_cfg = dict(GATE_OFF)   # §123 — see GATE_OFF above
-    b._atr_gate_cache = {}
     return b
 
 
@@ -277,7 +266,7 @@ def test_constants():
     check("TP1_FRAC == 1.0", abs(bot.TP1_FRAC - 1.0) < 1e-9)
     check("TP2_FRAC == 3.0", abs(bot.TP2_FRAC - 3.0) < 1e-9)
     check("STOP_FRAC == 0.15", abs(bot.STOP_FRAC - 0.15) < 1e-9)
-    check("RISK_PCT == 1.25%", abs(bot.RISK_PCT - 0.0125) < 1e-9)
+    check("RISK_PCT == 2.0% (Mask31 Winner 2%)", abs(bot.RISK_PCT - 0.02) < 1e-9)
     check("MAX_TRADES_PER_DAY == 1", bot.MAX_TRADES_PER_DAY == 1)
     check("DAILY_CAP_DOLLARS disabled (0.0)", bot.DAILY_CAP_DOLLARS == 0.0)
     check("ORB_RISK_MULT == 0.25", abs(bot.ORB_RISK_MULT - 0.25) < 1e-9)
@@ -1936,253 +1925,14 @@ def test_open_trade_cap_env_override():
 
 
 # ===========================================================================
-# §123 ATR(10) volatility gate
+# §123 ATR(10) volatility gate — REMOVED with the gate (Mask31 Winner 2%, 2026-09-27).
+# Its tests went with it: `atr_gate.py` + `test_atr_gate.py` were deleted and the
+# two `test_atr_gate*()` calls were dropped from run_all().
 # =========================================================================
 
 def _gate_df(n_days=60, seed=5):
     """M5 candles spanning n_days broker days (each broker day = 288 bars)."""
     return make_m5_df(n_days=n_days, rng_seed=seed)
-
-
-def _force_last_broker_day(df, width):
-    """Give the FINAL broker day an EXACT range ``width``.
-
-    The last 288 bars are exactly one broker day. Holding that whole day flat at
-    the PREVIOUS day's last close makes the first bar's true range exactly
-    ``width`` too (a fresh random-walk level would otherwise dominate it via the
-    overnight gap), so the day's opening ATR(10) is ``width``.
-    """
-    d = df.copy()
-    lc = float(d["close"].iloc[-289])          # the bar before the final day
-    d.loc[d.index[-288:], "high"] = lc + width
-    d.loc[d.index[-288:], "low"] = lc - width
-    d.loc[d.index[-288:], "close"] = lc
-    return d
-
-
-def _valid_lv():
-    """A prior-day-level dict good enough for _place_day_orders to proceed.
-
-    Used so the gate's behavioural checks FAIL CLEANLY (rather than exploding in
-    compute_stop_dist) if the gate hook is ever removed.
-    """
-    return {"day": "2026-09-24", "high": 101.0, "low": 99.0,
-            "range": 2.0, "n_bars": 288}
-
-
-def _gate_bot(df, cfg=None):
-    """A bot whose gate sees `df`, with its broker day pinned to df's LAST day."""
-    import atr_gate as AG
-    b = _make_bot()
-    b.atr_gate_cfg = dict(cfg or {"enabled": True, "pct": 70.0, "n": 10,
-                                  "lookback": 60, "min_obs": 20})
-    b.client.candles = {p: df for p in bot.COMBO_PAIRS}
-    series = AG.opening_atr_series(bot._atr_gate_rows(df), 10)
-    today = max(series)
-    b._broker_day = lambda: date.fromisoformat(today)
-    return b, series, today
-
-
-def test_atr_gate():
-    print("\n§123 pct70 ATR(10) volatility gate:")
-    import atr_gate as AG
-
-    # -- shipped defaults: a tripwire, so disabling the gate in the placement
-    #    tests above cannot hide a change to the LIVE configuration ----------
-    default = AG.config_from_env({})
-    check("gate is ON by default", default["enabled"] is True, str(default))
-    check("default is pct70", default["pct"] == 70.0, str(default["pct"]))
-    check("default ATR period is 10", default["n"] == 10)
-    check("default lookback is 60 days", default["lookback"] == 60)
-    check("default min_obs is 20", default["min_obs"] == 20)
-    check("gate requests more than the 2,000-bar level fetch",
-          bot.ATR_GATE_CANDLES > 2000, str(bot.ATR_GATE_CANDLES))
-    check("bot and tests share one gate module", bot.atr_gate is AG)
-
-    # -- candle -> rows helper ----------------------------------------------
-    check("_atr_gate_rows(None) -> []", bot._atr_gate_rows(None) == [])
-    check("_atr_gate_rows(empty) -> []", bot._atr_gate_rows(pd.DataFrame()) == [])
-    check("_atr_gate_rows(missing columns) -> []",
-          bot._atr_gate_rows(pd.DataFrame({"x": [1, 2]})) == [])
-    _r = bot._atr_gate_rows(_gate_df(2))
-    check("_atr_gate_rows yields one dict per bar", len(_r) == 2 * 288, str(len(_r)))
-
-    # -- the off switch ------------------------------------------------------
-    b, _s, _d = _gate_bot(_gate_df(60), cfg=dict(GATE_OFF))
-    check("ATR_GATE=0 lets every pair through",
-          b._atr_gate("XAUUSD") == ("ok", "gate off"))
-
-    # -- fail-closed: no candles --------------------------------------------
-    b = _make_bot()
-    b.atr_gate_cfg = dict(GATE_OFF, enabled=True)
-    _dec, _why = b._atr_gate("XAUUSD")
-    check("no candles DEFERS rather than latching the pair", _dec == "defer", _why)
-
-    # -- THE ROLLOVER TRAP: today's first bar has not closed yet -------------
-    b, series, today = _gate_bot(_gate_df(60))
-    b._broker_day = lambda: date.fromisoformat(today) + timedelta(days=1)
-    _dec, _why = b._atr_gate("XAUUSD")
-    check("a not-yet-started broker day DEFERS", _dec == "defer", _why)
-    check("the defer reason names the rollover", "not closed yet" in _why, _why)
-
-    # -- too little history is a real SKIP, not a defer ----------------------
-    b, _s, _d = _gate_bot(_gate_df(5))
-    b._broker_day = lambda: date(2030, 1, 1)
-    _dec, _why = b._atr_gate("XAUUSD")
-    check("too little history fails CLOSED", _dec == "skip", _why)
-    check("the skip reason names the missing history", "history" in _why, _why)
-
-    # -- a quiet day is skipped, an active day is allowed --------------------
-    b, series, today = _gate_bot(_force_last_broker_day(_gate_df(60), 0.001))
-    _dec, _why = b._atr_gate("XAUUSD")
-    check("a below-p70 opening ATR SKIPS the pair", _dec == "skip", _why)
-    check("the skip reason quotes the percentile", "p70" in _why, _why)
-    b, series, today = _gate_bot(_force_last_broker_day(_gate_df(60), 5.0))
-    _dec, _why = b._atr_gate("XAUUSD")
-    check("an above-p70 opening ATR ALLOWS the pair", _dec == "ok", _why)
-
-    # -- decided per PAIR, on that pair's own history ------------------------
-    b, _s, _t = _gate_bot(_force_last_broker_day(_gate_df(60), 5.0))
-    b.client.candles["USDJPY"] = _force_last_broker_day(_gate_df(60, seed=6), 0.001)
-    check("one quiet pair does not silence another",
-          b._atr_gate("XAUUSD")[0] == "ok" and b._atr_gate("USDJPY")[0] == "skip")
-
-    # -- placement is actually blocked and the pair latched ------------------
-    b, _s, _d = _gate_bot(_force_last_broker_day(_gate_df(60), 0.001))
-    b._place_day_orders("XAUUSD", _valid_lv(), 5000.0)
-    check("a gated pair places NOTHING", b.client.placed == [], str(b.client.placed))
-    check("a gated pair is latched for the broker day",
-          b._day_setup_skipped.get("XAUUSD") == b._broker_day(),
-          str(b._day_setup_skipped))
-    check("the stand-down is announced on Telegram",
-          any("ATR gate" in s for s in b.tg.sent), str(b.tg.sent))
-
-    # -- a DEFER must NOT latch, or every day would be silently skipped ------
-    b, series, today = _gate_bot(_gate_df(60))
-    b._broker_day = lambda: date.fromisoformat(today) + timedelta(days=1)
-    b._place_day_orders("XAUUSD", _valid_lv(), 5000.0)
-    check("a deferred pair is NOT latched (so repair can retry)",
-          b._day_setup_skipped == {}, str(b._day_setup_skipped))
-    check("a deferred pair places nothing yet", b.client.placed == [])
-
-    # -- the per-day cache: one deep fetch per pair per day -----------------
-    b, _s, _t = _gate_bot(_force_last_broker_day(_gate_df(60), 5.0))
-    for _ in range(4):
-        b._atr_gate("XAUUSD")
-    _fetches = [c for c in b.client.calls if c[0] == "get_candles_ml"]
-    check("candles are fetched once per pair per broker day",
-          len(_fetches) == 1, str(len(_fetches)))
-    check("the gate asks for the deep history, not the 2000-bar level fetch",
-          _fetches and _fetches[0][3] == bot.ATR_GATE_CANDLES, str(_fetches[:1]))
-    b, series, today = _gate_bot(_gate_df(60))
-    b._broker_day = lambda: date.fromisoformat(today) + timedelta(days=1)
-    for _ in range(4):
-        b._atr_gate("XAUUSD")
-    _fetches = [c for c in b.client.calls if c[0] == "get_candles_ml"]
-    check("a deferred day is NOT re-fetched every loop (60s TTL)",
-          len(_fetches) == 1, str(len(_fetches)))
-
-    # -- wiring: both slots gated, on every placement path -------------------
-    pdo = inspect.getsource(bot.XJNBot._place_day_orders)
-    check("_place_day_orders is gated (covers rollover AND restart repair)",
-          "_atr_gate(pair)" in pdo)
-    check("a skip latches the pair inside _place_day_orders",
-          "self._day_setup_skipped[pair] = self._broker_day()" in pdo)
-    check("a defer returns WITHOUT latching", 'if gate == "defer":' in pdo)
-    orb = inspect.getsource(bot.XJNBot._orb_day_setup)
-    check("the ORB slot is gated too (the gate is per PAIR)", "_atr_gate(p)" in orb)
-    check("a gated ORB latches that pair's ORB day",
-          'if gate == "skip":' in orb and "self.orb_day_computed[p] = today_utc" in orb)
-    check("the gate config is logged at startup",
-          "atr_gate.describe" in inspect.getsource(bot.XJNBot.__init__))
-    check("the gate fetches the deep candle history itself",
-          "ATR_GATE_CANDLES" in inspect.getsource(bot.XJNBot._atr_gate))
-
-
-def _gate_e2e_frame(calm=0.04, last=0.04, today=0.002, include_today=True):
-    """A drift-free M5 frame engineered for the gate's end-to-end test.
-
-    Everything sits at 100 so the prior-day levels stay UNBROKEN — the bot never
-    re-arms a level already traded through since the broker-day start — while the
-    ranges are chosen so today's opening ATR10 is dominated by the PREVIOUS day's
-    last nine bars, exactly as ATR10 behaves across a rollover.
-    """
-    import numpy as np
-    n = 61 if include_today else 60            # broker days from 2026-08-26
-    n_bars = n * 288
-    t = pd.date_range("2026-08-25 21:00:00", periods=n_bars, freq="5min")
-    close = np.full(n_bars, 100.0)
-    high, low = close + calm / 2.0, close - calm / 2.0
-    s = (n - 2) * 288                          # the last PRIOR broker day
-    high[s:s + 288] = 100.0 + last / 2.0
-    low[s:s + 288] = 100.0 - last / 2.0
-    if include_today:                          # the day under test (2026-10-25)
-        high[s + 288:] = 100.0 + today / 2.0
-        low[s + 288:] = 100.0 - today / 2.0
-    return pd.DataFrame({"time": t, "open": close, "high": high, "low": low,
-                         "close": close})
-
-
-def test_atr_gate_defers_at_rollover_then_places():
-    """END-TO-END, the behaviour that actually matters: at the 21:00 UTC rollover
-    the gate cannot read today's first bar (it closes at 21:05), so the day setup
-    must DEFER — and the existing restart-repair path must then PLACE the orders
-    once that bar has closed.
-
-    Testing the two halves in isolation is not enough: if the join is broken the
-    bot places NOTHING all day, and only a 'defer' line in the log says why.
-    """
-    print("\n§123 gate end-to-end: rollover defers, repair then places:")
-    day = date(2026, 10, 25)                     # the broker day under test
-    before = _gate_e2e_frame(include_today=False)     # 2026-10-25 absent -> defer
-    ok_df = _gate_e2e_frame(last=0.8, today=0.002)    # wide prior day -> gate ok
-    skip_df = _gate_e2e_frame(calm=0.5, last=0.01, today=0.002)   # -> gate skip
-    real_utc_now = bot.utc_now
-    try:
-        # 21:02 UTC on 10-24 == just after the rollover that STARTS broker day 10-25
-        bot.utc_now = lambda: datetime(2026, 10, 24, 21, 2, 0)
-        c = FakeClient()
-        b = _make_bot(client=c)
-        b.atr_gate_cfg = {"enabled": True, "pct": 70.0, "n": 10,
-                          "lookback": 60, "min_obs": 20}
-        b._broker_day = lambda: day
-        c.candles = {p: before for p in bot.COMBO_PAIRS}
-
-        b._day_rollover(5000.0)
-        check("the rollover still completes and latches the day",
-              b.day_levels_computed == day, str(b.day_levels_computed))
-        check("at 21:02 the gated pair places NOTHING", c.placed == [], str(c.placed))
-        check("...and is NOT stood down for the whole day",
-              b._day_setup_skipped == {}, str(b._day_setup_skipped))
-        check("...and no gate stand-down was announced",
-              not any("ATR gate" in s for s in b.tg.sent), str(b.tg.sent))
-
-        # 21:06 UTC: the broker day's first bar has closed, and it is a high-ATR day
-        bot.utc_now = lambda: datetime(2026, 10, 24, 21, 6, 0)
-        c.candles = {p: ok_df for p in bot.COMBO_PAIRS}
-        b._repair_next_at = {}
-        repaired = b._repair_missing_day_orders(5000.0)
-        check("the repair path runs once the first bar has closed",
-              repaired is True, str(repaired))
-        check("the deferred pair IS placed after ~21:05",
-              "XAUUSD" in {p[0] for p in c.placed}, str(c.placed))
-        check("a placement (not a gate stand-down) was announced",
-              any("orders placed" in s for s in b.tg.sent), str(b.tg.sent))
-
-        # a real SKIP is a different animal: latched, and never placed later
-        c2 = FakeClient()
-        b2 = _make_bot(client=c2)
-        b2.atr_gate_cfg = dict(b.atr_gate_cfg)
-        b2._broker_day = lambda: day
-        c2.candles = {p: skip_df for p in bot.COMBO_PAIRS}
-        b2._day_rollover(5000.0)
-        check("a real SKIP stands the pair down (latched)",
-              b2._day_setup_skipped.get("XAUUSD") == day, str(b2._day_setup_skipped))
-        check("a latched pair places nothing, then or later",
-              c2.placed == [] and b2._repair_missing_day_orders(5000.0) is False,
-              f"placed={c2.placed}")
-    finally:
-        bot.utc_now = real_utc_now
 
 
 # ===========================================================================
@@ -2458,8 +2208,6 @@ def run_all():
     test_sizing_guard_25pct()
     test_orb_xjn_slot_coexistence_and_bool_cancel()
     test_restart_day_ownership()
-    test_atr_gate()
-    test_atr_gate_defers_at_rollover_then_places()
     test_credential_wiring()
     test_baked_credentials_alone_can_start()
     test_credential_resolver_is_wired_into_init()
