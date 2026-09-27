@@ -835,10 +835,62 @@ class GoatRiskGuard:
         start = self.funded_start_balance or CHALLENGE_INITIAL_BALANCE
         return balance - start, None
 
+    # ── Verified account flatten ──────────────────────────────────────────
+    # A lock/breach/exit path must NEVER trust a single best-effort flatten:
+    # the Match-Trader adapter closes positions ONE BY ONE (MT has no
+    # account-wide flatten endpoint), so a partial failure leaves a live leg
+    # running while the bot stands down for the day. Every flatten is therefore
+    # CLOSE -> RE-QUERY -> retry until the broker reports no open positions
+    # (bounded), and a final failure is escalated loudly for a manual close.
+    MAX_FLATTEN_ATTEMPTS = 4
+    FLATTEN_RETRY_SEC    = 1.0
+
+    def open_position_count(self, client) -> Optional[int]:
+        """Broker-reported open-position count, or None when it could not be
+        read. Fail-UNKNOWN: callers must NOT treat a failed query as 'flat'."""
+        try:
+            rows = client.get_open_positions()
+        except Exception:
+            return None
+        if rows is None:
+            return None
+        try:
+            return len(rows)
+        except TypeError:
+            return None
+
+    def flatten_all(self, client) -> bool:
+        """Close EVERY open position and VERIFY it, retrying until the broker
+        reports none. Returns True only when the account is CONFIRMED flat;
+        otherwise logs CRITICAL + Telegram so it can be closed by hand."""
+        remaining: Optional[int] = None
+        for attempt in range(1, self.MAX_FLATTEN_ATTEMPTS + 1):
+            client.close_all_positions()
+            remaining = self.open_position_count(client)
+            if remaining == 0:
+                if attempt > 1:
+                    self.logger.warning(
+                        f"Flatten verified flat after {attempt} attempt(s)")
+                return True
+            shown = "unreadable" if remaining is None else f"{remaining} position(s)"
+            self.logger.warning(
+                f"Flatten attempt {attempt}/{self.MAX_FLATTEN_ATTEMPTS}: "
+                f"{shown} still open — retrying")
+            if attempt < self.MAX_FLATTEN_ATTEMPTS:
+                time.sleep(self.FLATTEN_RETRY_SEC)
+        self.logger.critical(
+            f"🚨 FLATTEN NOT VERIFIED after {self.MAX_FLATTEN_ATTEMPTS} attempts "
+            f"({remaining} position(s) still open) — CLOSE MANUALLY NOW")
+        self.tg.send(
+            f"🚨 FLATTEN FAILED — {remaining if remaining is not None else 'some'} "
+            f"position(s) still open after {self.MAX_FLATTEN_ATTEMPTS} attempts.\n"
+            f"CLOSE THEM MANUALLY NOW.")
+        return False
+
     def check_breach(self, balance, equity, client) -> Optional[str]:
         if equity <= GOAT_HARD_FLOOR:
             self.failed = True
-            client.close_all_positions()
+            self.flatten_all(client)
             self.tg.send(
                 f"❌ FAIL | Hard floor breach!\n"
                 f"Equity ${equity:.2f} ≤ floor ${GOAT_HARD_FLOOR:.2f}\n"
@@ -847,13 +899,22 @@ class GoatRiskGuard:
         dpnl = self.daily_pnl(equity)
         dd_trigger = self.day_open_balance * GOAT_DAILY_DD_PCT - GOAT_DAILY_DD_BUFFER
         if dpnl <= -dd_trigger and not self.daily_locked:
-            client.close_all_positions()
             self.daily_locked = True
             self.lock_reason  = "daily-loss"
+            flat = self.flatten_all(client)
             self.tg.send(
                 f"⚠️ Daily DD buffer hit — closing all & locking!\n"
                 f"Day P&L ${dpnl:.2f} | Limit ${self.day_open_balance * GOAT_DAILY_DD_PCT:.0f} | Buffer ${GOAT_DAILY_DD_BUFFER:.0f}\n"
+                f"{'✅ All positions verified closed.' if flat else '🚨 NOT verified flat — see the CRITICAL log!'}\n"
                 f"Locked until next server day.")
+            return "daily-loss-locked"
+        if (self.daily_locked and self.lock_reason == "daily-loss"
+                and self.open_position_count(client) not in (0, None)):
+            # The lock already fired but a leg survived (a partial flatten, or a
+            # fill that raced the close). Keep verifying/retrying every loop
+            # until the broker confirms flat.
+            self.logger.warning("Daily lock still holds open position(s) — re-flattening")
+            self.flatten_all(client)
             return "daily-loss-locked"
         return None
 
@@ -887,7 +948,7 @@ class GoatRiskGuard:
             # Cancel resting entries first, then flatten every bot position.
             # At a completed evaluation there must be no orphan stop left live.
             client.cancel_all_orders(symbols=COMBO_PAIRS)
-            client.close_all_positions()
+            self.flatten_all(client)
             self.tg.send(
                 f"🎉 EVALUATION TARGET LOCKED! Equity ${equity:.2f} ≥ ${target:.2f}\n"
                 f"Step {completed_stage} valid days: {self.valid_days}/{GoatRiskGuard.MIN_VALID_DAYS}. "
@@ -953,7 +1014,7 @@ class GoatRiskGuard:
             return False
         self.daily_profit_capped = True
         client.cancel_all_orders(symbols=COMBO_PAIRS)
-        client.close_all_positions()
+        self.flatten_all(client)
         self.logger.info(
             f"Daily profit cap reached: day P&L ${day_pnl:.2f} ≥ "
             f"${FUNDED_DAILY_PROFIT_CAP:.2f} — flattened, standing down for today")
@@ -989,7 +1050,7 @@ class GoatRiskGuard:
             return False
         self.secure_engaged = True
         client.cancel_all_orders(symbols=COMBO_PAIRS)
-        client.close_all_positions()
+        self.flatten_all(client)
         self.logger.info(
             f"Pass-secure: day P&L ${day_pnl:.2f} ≥ ${SECURE_DAY_PROFIT:.2f} with "
             f"{self.valid_days}/{GoatRiskGuard.MIN_VALID_DAYS} valid days — locked "

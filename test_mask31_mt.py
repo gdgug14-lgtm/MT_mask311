@@ -1866,6 +1866,71 @@ def test_auth_edge_resilience():
           a3.authenticate() is True)
 
 
+def test_verified_flatten():
+    print("\nVerified flatten (close -> re-query -> retry on every lock/exit path):")
+    log = logging.getLogger("flatten")
+    tg = _FakeTG()
+    g = bot.GoatRiskGuard(log, tg)
+    g.day_open_balance = 5000.0
+    old_retry = bot.GoatRiskGuard.FLATTEN_RETRY_SEC
+    bot.GoatRiskGuard.FLATTEN_RETRY_SEC = 0.0
+    try:
+        # Already flat: one close, verified immediately.
+        c = FakeClient()
+        check("already-flat account verifies on the first attempt",
+              g.flatten_all(c) is True and c.closed_all == 1, f"closed_all={c.closed_all}")
+
+        # A leg survives two closes, then clears: keep going until flat.
+        c2 = FakeClient()
+        c2.open_positions = [{"symbol": "XAUUSD", "positionId": "p1"}]
+
+        def _clear_on_third():
+            if c2.closed_all >= 3:
+                c2.open_positions = []
+            return [dict(p) for p in c2.open_positions]
+        c2.get_open_positions = _clear_on_third
+        check("a straggler is re-closed until the broker reports flat",
+              g.flatten_all(c2) is True and c2.closed_all == 3, f"closed_all={c2.closed_all}")
+
+        # Never clears: bounded retries + loud escalation (no infinite loop).
+        c3 = FakeClient()
+        c3.open_positions = [{"symbol": "XAUUSD", "positionId": "p1"}]
+        n_before = len(tg.sent)
+        ok3 = g.flatten_all(c3)
+        check("a flatten that never sticks is bounded",
+              ok3 is False and c3.closed_all == bot.GoatRiskGuard.MAX_FLATTEN_ATTEMPTS,
+              f"closed_all={c3.closed_all}")
+        check("failed flatten escalates loudly",
+              any("FLATTEN FAILED" in str(m) for m in tg.sent[n_before:]))
+
+        # An unreadable broker must NOT be mistaken for a flat account.
+        c4 = FakeClient()
+
+        def boom():
+            raise RuntimeError("edge down")
+        c4.get_open_positions = boom
+        check("an unreadable broker is NOT treated as flat", g.flatten_all(c4) is False)
+
+        # The daily lock uses the verified flatten, and keeps retrying on later
+        # loops while a leg survives.
+        c5 = FakeClient()
+        c5.open_positions = [{"symbol": "XAUUSD", "positionId": "p1"}]
+        g2 = bot.GoatRiskGuard(log, tg)
+        g2.day_open_balance = 5000.0
+        res = g2.check_breach(4875.0, 4875.0, c5)
+        check("daily lock fires and runs the verified flatten",
+              res == "daily-loss-locked"
+              and c5.closed_all == bot.GoatRiskGuard.MAX_FLATTEN_ATTEMPTS,
+              f"closed_all={c5.closed_all}")
+        c5.closed_all = 0
+        g2.check_breach(4875.0, 4875.0, c5)
+        check("while locked, a surviving leg is re-flattened on the next loop",
+              c5.closed_all == bot.GoatRiskGuard.MAX_FLATTEN_ATTEMPTS,
+              f"closed_all={c5.closed_all}")
+    finally:
+        bot.GoatRiskGuard.FLATTEN_RETRY_SEC = old_retry
+
+
 def test_day_setup_cap():
     print("\nMask31 Winner 2% setups/day cap (DAY_SETUP_CAP=2, engine admission order):")
     check("DAY_SETUP_CAP == 2", bot.DAY_SETUP_CAP == 2, str(bot.DAY_SETUP_CAP))
@@ -2244,6 +2309,7 @@ def run_all():
     test_orb_exit()
     test_entry_cutoff()
     test_guard_locks()
+    test_verified_flatten()
     test_account_identity_safety()
     test_auth_edge_resilience()
     test_multi_account_slot_configuration()
