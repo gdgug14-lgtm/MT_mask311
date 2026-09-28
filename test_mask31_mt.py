@@ -2854,6 +2854,32 @@ def test_aggregate_margin_guard():
     check("an X-J-N and an ORB position on the SAME symbol ARE both counted",
           abs(committed3 - 2 * 1382.22) < 0.05, f"{committed3} parts={parts3}")
 
+    # a pair must not be blocked against ITS OWN committed leg. Caught live
+    # 2026-09-28: `NAS100=2,121 + committed[USDJPY/xjn=390, NAS100/xjn=2,121]
+    # = 4,633 ... BLOCKED` — spurious, its own resting entry was counted twice.
+    # A FALSE block silently stops a pair trading, so it is as bad as a miss.
+    c5 = FakeClient()
+    b5 = _make_bot(client=c5)
+    del b5._margin_ok
+    b5.specs["NAS100"] = {"marginPerLot": 30291.70}
+    b5.specs["USDJPY"] = {"marginPerLot": 999.90}
+    c5.open_orders = [{"id": "O-NDX", "symbol": "NDX100", "side": "buy",
+                       "qty": 0.07, "type": "STOP", "status": "Open"},
+                      {"id": "O-JPY", "symbol": "USDJPY", "side": "buy",
+                       "qty": 0.39, "type": "STOP", "status": "Open"}]
+    b5.pending_orders["NAS100"]["long"] = "O-NDX"
+    b5.pending_orders["USDJPY"]["long"] = "O-JPY"
+    check("a pair is NOT blocked against its own committed leg",
+          b5._margin_ok("NAS100", 0.07, bal) is True,
+          f"committed={b5._committed_margin()}")
+    check("...while the OTHER leg is still counted in the total",
+          b5._committed_margin(exclude_pair="NAS100", exclude_slot="xjn")[0]
+          == 389.961, f"{b5._committed_margin(exclude_pair='NAS100', exclude_slot='xjn')}")
+    check("the ORB book is excluded by slot, not conflated with xjn",
+          b5._committed_margin(exclude_pair="NAS100", exclude_slot="orb")[0]
+          == b5._committed_margin()[0],
+          f"{b5._committed_margin(exclude_pair='NAS100', exclude_slot='orb')}")
+
     # an unmeasured pair keeps the old permissive behaviour (never a new
     # silent no-trade), and a real over-commit is still reported
     c4 = FakeClient()

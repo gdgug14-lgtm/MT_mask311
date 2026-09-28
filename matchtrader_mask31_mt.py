@@ -1471,9 +1471,18 @@ class XJNBot:
         except (TypeError, ValueError):
             return None
 
-    def _committed_margin(self) -> Tuple[float, List[str], bool]:
+    def _committed_margin(self, exclude_pair: str = "",
+                          exclude_slot: str = "") -> Tuple[float, List[str], bool]:
         """Margin the account must hold if EVERY leg that can be open at once
         were open. Returns (total, breakdown, complete).
+
+        `exclude_pair`/`exclude_slot` skip ONE (pair, slot) leg — the candidate
+        the caller is about to place. Without that, a pair that still has its
+        own resting entry committed gets counted TWICE (once as committed, once
+        as the candidate) and is wrongly refused. Caught live 2026-09-28:
+        `NAS100=2,121 + committed[USDJPY/xjn=390, NAS100/xjn=2,121] = 4,633 ...
+        BLOCKED` — that block was spurious. A FALSE block is as damaging as a
+        missed one, because the pair just silently stops trading.
 
         Grouped per (pair, slot) and taking the LARGER of the slot's open
         position and its resting entry, because:
@@ -1521,6 +1530,8 @@ class XJNBot:
                   getattr(self, "orb_pending_orders", None) or {}, "orb"))
         for trades, pend, slot in books:
             for pair in (self.combo if slot == "xjn" else ORB_PAIRS):
+                if pair == exclude_pair and slot == exclude_slot:
+                    continue          # the candidate's own leg — not "committed"
                 levels: List[float] = []
                 t = trades.get(pair) or {}
                 pid = str(t.get("position_id") or "")
@@ -1545,7 +1556,8 @@ class XJNBot:
                     parts.append(f"{pair}/{slot}={slot_m:,.0f}")
         return total, parts, complete
 
-    def _margin_ok(self, symbol: str, lots: float, balance: float) -> bool:
+    def _margin_ok(self, symbol: str, lots: float, balance: float,
+                   slot: str = "xjn") -> bool:
         """AGGREGATE margin guard: this leg PLUS everything already committed
         must fit the budget TOGETHER — not merely this leg on its own.
 
@@ -1554,12 +1566,16 @@ class XJNBot:
         budget. At the book's own sizing gold + NAS100 alone is $4,416 = 117%,
         while each leg passes a per-position test comfortably — which is exactly
         how the over-commitment stayed invisible.
+
+        `slot` names the book this candidate belongs to so its OWN leg can be
+        excluded from the committed total (see `_committed_margin`).
         """
         mine = self._margin_for_lots(symbol, lots)
         if mine is None:
             return True   # no measurement → let the broker reject if it wants
         cap = max(balance, CHALLENGE_INITIAL_BALANCE) * MARGIN_BUDGET_FRAC
-        committed, parts, complete = self._committed_margin()
+        committed, parts, complete = self._committed_margin(
+            exclude_pair=symbol, exclude_slot=slot)
         total = committed + mine
         if total <= cap:
             return True
@@ -3165,7 +3181,7 @@ class XJNBot:
             return
         if not self._day_setup_cap_ok(pair, "orb", balance):
             return "cap"
-        if not self._margin_ok(pair, lots, balance):
+        if not self._margin_ok(pair, lots, balance, slot="orb"):
             self.log.warning(f"[{pair}] ORB aggregate margin guard: {lots} lots "
                              f"ALONGSIDE the legs already committed would exceed "
                              f"the {MARGIN_BUDGET_FRAC:.0%} margin budget — skipping")

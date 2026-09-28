@@ -105,7 +105,13 @@ lock event on a $5,000 account) — see RESULTS.md §132 before raising risk aga
   a slot's open position and its resting entry — the fill handler cancels the
   opposite side, so only one position per pair per slot can exist — while the
   **X-J-N and ORB books are summed**, since both may hold the same symbol.
-  Gold + NAS100 is now refused; USDJPY + NAS100 still places at 94%.
+  Gold + NAS100 at the sizes that first exposed this is refused; today's
+  (smaller) sizing fits all three at $3,619 of a $3,750 budget.
+  The candidate's OWN (pair, slot) leg is **excluded** from the committed
+  total — counting it twice produced a spurious block live on 2026-09-28
+  (`NAS100=2,121 + committed[USDJPY/xjn=390, NAS100/xjn=2,121] = 4,633 ...
+  BLOCKED`). A false block silently stops a pair trading, so it is treated as
+  being as damaging as a missed one.
 - 🔴 **Adapter `None` semantics (fixed 2026-09-28):** MT's `position/edit` is a
   **full-state replace** — `slPrice` AND `tpPrice` are always sent, and `0`
   means "no level of this kind". TradeLocker PATCHes instead and simply OMITS an
@@ -149,8 +155,8 @@ lock event on a $5,000 account) — see RESULTS.md §132 before raising risk aga
   credentials — this repo must stay PRIVATE. They are also in git history
   (`e720d32`, `ec2fc29`), so deleting the file does not remove them: ROTATE if ever
   exposed.
-- Tests: `python3 test_mask31_mt.py` (357 checks) + `python3 test_mt_adapter.py`
-  (61) — 418 checks, all offline (`test_atr_gate.py` went with `atr_gate.py`)
+- Tests: `python3 test_mask31_mt.py` (360 checks) + `python3 test_mt_adapter.py`
+  (61) — 421 checks, all offline (`test_atr_gate.py` went with `atr_gate.py`)
 - ✅ **Live-verified on the real demo account (2026-09-28):** 28/28 checks on a
   0.01-lot position — the adapter's `None` semantics, the level readers, the
   verified stop attach, the TP backstop, and the every-loop net genuinely
