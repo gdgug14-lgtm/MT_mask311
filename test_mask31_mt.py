@@ -194,7 +194,17 @@ class FakeClient:
 
     def modify_position(self, position_id, sl=None, tp=None, symbol=""):
         self.modified.append((position_id, sl, tp))
-        return self._rec("modify_position", position_id, sl, tp, symbol)
+        ok, msg = self._rec("modify_position", position_id, sl, tp, symbol)
+        # The real broker stores the stop ON the position row (MT `stopLoss`), so
+        # the verified attach can read it back; mirror that here. Only an
+        # ACCEPTED edit changes anything — a rejected one must stay invisible,
+        # otherwise the retry path could never be tested.
+        if ok and sl is not None:
+            for p in self.open_positions:
+                if str(p.get("id")) == str(position_id):
+                    p["stopLoss"] = sl
+                    break
+        return ok, msg
 
     def place_stop_order(self, symbol, side, qty, stop_price):
         self.placed.append((symbol, side, qty, stop_price))
@@ -240,6 +250,8 @@ def _make_bot(tg=None, client=None):
     b._repair_next_at = {}
     b._admitted_day = None
     b._admitted_setups = []
+    b._sl_repair_next_at = {}
+    b._sl_alert_last = {}
     b._error_count = 0
     b._last_heartbeat = None
     b._broker_reconciled = False
@@ -2299,6 +2311,201 @@ def test_startup_auth_backoff_and_state_dirs():
           "MTAdapter(logger=" not in pf_src, "")
 
 
+# ===========================================================================
+# 6b. Verified stop-loss attach (the 2026-09-28 naked-position fix)
+# ===========================================================================
+def test_verified_stop_attach():
+    print("\nverified stop-loss attach (a position may never sit without a stop):")
+    real_retry = bot.XJNBot.SL_ATTACH_RETRY_SEC
+    bot.XJNBot.SL_ATTACH_RETRY_SEC = 0.0        # no sleeps in tests
+
+    def naked(sym="NDX100"):
+        return {"id": "PX", "qty": "0.07", "symbol": sym, "side": "sell",
+                "avgPrice": "30401.7"}
+
+    class DeadClient(FakeClient):
+        """Edit ACCEPTED, nothing ever changes — the live failure mode."""
+
+        def modify_position(self, position_id, sl=None, tp=None, symbol=""):
+            self.modified.append((position_id, sl, tp))
+            self.calls.append(("modify_position", position_id, sl, tp, symbol))
+            return True, ""
+
+    class FlakyClient(FakeClient):
+        """The first edits are silently dropped, then one finally lands."""
+
+        def __init__(self, land_on=3):
+            super().__init__()
+            self.attempts = 0
+            self.land_on = land_on
+
+        def modify_position(self, position_id, sl=None, tp=None, symbol=""):
+            self.attempts += 1
+            self.modified.append((position_id, sl, tp))
+            self.calls.append(("modify_position", position_id, sl, tp, symbol))
+            if self.attempts >= self.land_on:
+                for p in self.open_positions:
+                    if str(p.get("id")) == str(position_id):
+                        p["stopLoss"] = sl
+            return True, ""
+
+    try:
+        # (a) working broker: written AND readable back -> exactly one attempt
+        c = FakeClient()
+        b = _make_bot(client=c)
+        c.open_positions = [naked()]
+        ok = b._attach_sl_verified("NDX100", "PX", 30550.0, tag="xjn")
+        check("verified attach True when the broker shows the stop", ok)
+        check("working path writes exactly once (no retry storm)",
+              len(c.modified) == 1, str(c.modified))
+        check("the broker row really carries the stop",
+              abs(float(c.open_positions[0]["stopLoss"]) - 30550.0) < 1e-9,
+              str(c.open_positions[0]))
+
+        # (b) a silently-dropped edit must be retried until READ BACK
+        cf = FlakyClient(land_on=3)
+        bf = _make_bot(client=cf)
+        cf.open_positions = [naked()]
+        okf = bf._attach_sl_verified("NDX100", "PX", 30550.0, tag="xjn")
+        check("silently-dropped edit is retried until verified",
+              okf and cf.attempts == 3, f"ok={okf} attempts={cf.attempts}")
+        check("no 🚨 while the retry eventually verifies",
+              not any("UNPROTECTED" in s for s in _tg_msgs(bf)), str(_tg_msgs(bf)))
+
+        # (c) never lands -> bounded retries, loud alert, caller told the truth
+        cd = DeadClient()
+        bd = _make_bot(client=cd)
+        cd.open_positions = [naked()]
+        bad = bd._attach_sl_verified("NDX100", "PX", 30550.0, tag="xjn")
+        check("unverifiable stop returns False (never a silent pass)", bad is False)
+        check("retries are bounded by MAX_SL_ATTACH_ATTEMPTS",
+              len(cd.modified) == bot.XJNBot.MAX_SL_ATTACH_ATTEMPTS,
+              f"{len(cd.modified)} != {bot.XJNBot.MAX_SL_ATTACH_ATTEMPTS}")
+        check("a failed attach ALERTS instead of logging only",
+              any("UNPROTECTED" in s for s in _tg_msgs(bd)), str(_tg_msgs(bd)))
+        # throttle: the 3 s loop must not flood Telegram with the same alarm
+        bd._attach_sl_verified("NDX100", "PX", 30550.0, tag="xjn")
+        check("repeat failures are alert-throttled (one 🚨 per window)",
+              sum(1 for s in _tg_msgs(bd) if "UNPROTECTED" in s) == 1,
+              str(_tg_msgs(bd)))
+
+        # (d) a position that closed before the attach is NOT an error
+        cg = FakeClient()
+        bg = _make_bot(client=cg)
+        cg.open_positions = []
+        check("already-closed position short-circuits as protected",
+              bg._attach_sl_verified("NDX100", "PZ", 30550.0, tag="xjn") is True)
+
+        # (e) an UNREADABLE broker must never be read as 'has a stop'
+        class BlindClient(FakeClient):
+            def get_open_positions(self):
+                raise RuntimeError("broker unreachable")
+
+        cb = BlindClient()
+        bb = _make_bot(client=cb)
+        state, px = bb._broker_stop_state("PX", symbol="NDX100")
+        check("unreadable broker reports state 'unknown', not 'stop'",
+              state == "unknown" and px is None, f"{state} {px}")
+        check("unreadable broker is NOT claimed as protected",
+              bb._attach_sl_verified("NDX100", "PX", 30550.0, tag="xjn") is False)
+
+        # (f) a tracked open trade with no broker stop is re-armed by the net
+        cn = FakeClient()
+        bn = _make_bot(client=cn)
+        cn.open_positions = [naked()]
+        bn.trades["NDX100"] = {
+            "direction": "short", "entry": 30401.7, "position_id": "PX",
+            "stop_dist": 100.0, "sl": 30501.7, "tp1": 30301.7, "tp2": 30101.7,
+            "tp1_done": False, "tp1_closed": False, "full_qty": 0.07, "open": True}
+        bn._ensure_open_trades_protected()
+        check("loop net re-attaches a missing stop on a tracked trade",
+              len(cn.modified) == 1
+              and abs(float(cn.open_positions[0]["stopLoss"]) - 30501.7) < 1e-9,
+              f"mod={cn.modified} pos={cn.open_positions}")
+
+        # (g) ...and leaves an already-protected trade alone
+        cm = FakeClient()
+        bm = _make_bot(client=cm)
+        protected = naked()
+        protected["stopLoss"] = 30501.7
+        cm.open_positions = [protected]
+        bm.trades["NDX100"] = dict(bn.trades["NDX100"])
+        bm._ensure_open_trades_protected()
+        check("loop net does NOT touch an already-protected position",
+              cm.modified == [], str(cm.modified))
+
+        # (h) the net is throttled while a repair keeps failing
+        cr = DeadClient()
+        br = _make_bot(client=cr)
+        cr.open_positions = [naked()]
+        br.trades["NDX100"] = dict(bn.trades["NDX100"])
+        br._ensure_open_trades_protected()
+        calls_after = len(cr.calls)
+        br._ensure_open_trades_protected()
+        check("failed repairs back off instead of hammering the broker",
+              len(cr.calls) == calls_after, f"{len(cr.calls)} vs {calls_after}")
+
+        # (i) the ORB book is covered by the same net
+        co = FakeClient()
+        bo = _make_bot(client=co)
+        co.open_positions = [naked("XAUUSD")]
+        bo.orb_trades["XAUUSD"] = {
+            "direction": "short", "entry": 100.0, "position_id": "PX",
+            "stop_dist": 1.0, "sl": 101.0, "tp": 98.0, "full_qty": 0.01,
+            "open": True}
+        bo._ensure_open_trades_protected()
+        check("ORB trades are protected by the net too",
+              len(co.modified) == 1
+              and abs(float(co.open_positions[0]["stopLoss"]) - 101.0) < 1e-9,
+              str(co.modified))
+
+        # (j) end-to-end: a fill on a broker position with NO stop gets one
+        ce = FakeClient()
+        be = _make_bot(client=ce)
+        be.levels["XAUUSD"] = {"day": "2026-08-28", "high": 102.0, "low": 100.0,
+                              "range": 2.0 / bot.STOP_FRAC, "n_bars": 288}
+        be.pending_orders["XAUUSD"]["long"] = "O1"
+        ce.open_positions = [{"id": "PA", "qty": "0.07", "symbol": "XAUUSD",
+                              "side": "buy", "avgPrice": "101.0"}]
+        ce.order_history = [{"id": "O1", "symbol": "XAUUSD", "side": "buy",
+                             "status": "filled", "positionId": "PA",
+                             "avgPrice": "101.0"}]
+        be._sync_fills_and_arm(5000.0)
+        te = be.trades.get("XAUUSD") or {}
+        row = next((p for p in ce.open_positions if p.get("id") == "PA"), {})
+        check("X-J-N fill arms the SL ON THE BROKER, not just in memory",
+              te.get("open") is True and float(row.get("stopLoss") or 0) > 0,
+              f"trade={te} row={row}")
+        check("the broker stop equals the stored stop",
+              abs(float(row["stopLoss"]) - te["sl"]) < 1e-9,
+              f"row={row.get('stopLoss')} stored={te.get('sl')}")
+
+        # (k) a failed fill-time attach still leaves the trade MANAGED
+        ck = DeadClient()
+        bk = _make_bot(client=ck)
+        bk.levels["XAUUSD"] = be.levels["XAUUSD"]
+        ck.open_positions = [{"id": "PB", "qty": "0.07", "symbol": "XAUUSD",
+                              "side": "buy", "avgPrice": "101.0"}]
+        bk._arm_position("XAUUSD", "long", 101.0, "PB", 5000.0)
+        check("failed attach still tracks the trade (TP/EOD keep working)",
+              (bk.trades.get("XAUUSD") or {}).get("open") is True,
+              str(bk.trades.get("XAUUSD")))
+        check("failed fill-time attach warns in the fill Telegram message",
+              any("STOP NOT VERIFIED" in s for s in _tg_msgs(bk)), str(_tg_msgs(bk)))
+
+        # (l) regression guard: the naked path can no longer be silent
+        arm_src = inspect.getsource(bot.XJNBot._arm_position)
+        check("_arm_position no longer logs a bare `modify={ok}`",
+              "modify={ok}" not in arm_src, "")
+        check("_arm_position uses the verified attach",
+              "_attach_sl_verified" in arm_src, "")
+        check("the main loop runs the protection net every pass",
+              "_ensure_open_trades_protected()" in inspect.getsource(bot.XJNBot.run),
+              "")
+    finally:
+        bot.XJNBot.SL_ATTACH_RETRY_SEC = real_retry
+
+
 def run_all():
     test_constants()
     test_prior_day_levels()
@@ -2310,6 +2517,7 @@ def run_all():
     test_entry_cutoff()
     test_guard_locks()
     test_verified_flatten()
+    test_verified_stop_attach()
     test_account_identity_safety()
     test_auth_edge_resilience()
     test_multi_account_slot_configuration()

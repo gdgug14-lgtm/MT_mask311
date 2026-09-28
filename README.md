@@ -36,6 +36,12 @@ lock event on a $5,000 account) — see RESULTS.md §132 before raising risk aga
   `MAX_FLATTEN_ATTEMPTS = 4`, 1 s apart) until the account is confirmed flat; the
   daily lock keeps re-flattening on later loops while a leg survives, and a
   flatten that cannot be confirmed is escalated as CRITICAL + Telegram
+- Every position stop is **VERIFIED**: a fill attaches the SL and then
+  **re-reads it from the broker** (`position/edit` can be accepted without the
+  stop landing), retrying up to `MAX_SL_ATTACH_ATTEMPTS = 4` before escalating as
+  CRITICAL + Telegram; every loop re-checks each tracked open trade and re-arms a
+  position the broker shows without a stop (per pair/slot backoff, one alarm per
+  6 h). A position is therefore never left unprotected without a loud alert.
 - Adapter: `mt_adapter.py` exposes the TradeLocker client surface over the
   Match-Trader API (`matchtrader_client.py`), so the bot body is byte-equivalent
   to the deployed TradeLocker original (`azmamax7/Mask31` @ e25fd6d)
@@ -44,8 +50,8 @@ lock event on a $5,000 account) — see RESULTS.md §132 before raising risk aga
   credentials — this repo must stay PRIVATE. They are also in git history
   (`e720d32`, `ec2fc29`), so deleting the file does not remove them: ROTATE if ever
   exposed.
-- Tests: `python3 test_mask31_mt.py` (286 checks) + `python3 test_mt_adapter.py`
-  (32) — 318 checks, all offline (`test_atr_gate.py` went with `atr_gate.py`)
+- Tests: `python3 test_mask31_mt.py` (309 checks) + `python3 test_mt_adapter.py`
+  (32) — 341 checks, all offline (`test_atr_gate.py` went with `atr_gate.py`)
 - Preflight: `python3 mt_preflight.py --no-trade` (READ-ONLY: auth/specs/candles/
   quotes). Without `--no-trade` it ALSO places a tiny 0.01-lot stop + a market
   probe — never point that at an account you are not happy to trade.

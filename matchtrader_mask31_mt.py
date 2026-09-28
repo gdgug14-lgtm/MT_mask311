@@ -1347,6 +1347,18 @@ def compute_orb_lot_size(symbol: str, stop_dist: float, balance: float) -> float
 
 
 class XJNBot:
+    # ── Verified stop-loss attach (2026-09-28) ──────────────────────────
+    # A live position MUST end up with a broker-side stop. A single
+    # best-effort modify() is exactly how an NDX100 short ran for ~4 h with
+    # NO stop: the edit did not land, the caller only logged `modify={ok}`,
+    # and the once-per-process reconcile never came back to it. Every attach
+    # is therefore WRITE -> RE-READ THE STOP FROM THE BROKER -> retry
+    # (bounded), and every loop re-checks each tracked open trade.
+    MAX_SL_ATTACH_ATTEMPTS = 4      # modify attempts before escalating
+    SL_ATTACH_RETRY_SEC    = 1.0    # pause between attempts
+    SL_REPAIR_INTERVAL_SEC = 60.0   # per pair/slot backoff for the loop net
+    SL_ALERT_COOLDOWN_SEC  = 6 * 3600.0   # one 🚨 per pair/slot per window
+
     def __init__(self):
         self.combo = COMBO_PAIRS
         self.log = setup_logging(BOT_NAME)
@@ -1415,6 +1427,10 @@ class XJNBot:
         # Per-pair backoff for completing a day whose setup a restart adopted
         # only partially (bounded by the entry cutoff).
         self._repair_next_at: Dict[str, float] = {}
+        # Per pair/slot backoff + alert throttle for the VERIFIED stop attach
+        # (see _attach_sl_verified / _ensure_open_trades_protected).
+        self._sl_repair_next_at: Dict[str, float] = {}
+        self._sl_alert_last: Dict[str, float] = {}
 
     # ── Broker specs (all REAL, fetched live) ──
     def _fetch_specs(self):
@@ -1682,6 +1698,10 @@ class XJNBot:
             self._day_setup_skipped = {}
         if not isinstance(getattr(self, "_repair_next_at", None), dict):
             self._repair_next_at = {}
+        if not isinstance(getattr(self, "_sl_repair_next_at", None), dict):
+            self._sl_repair_next_at = {}
+        if not isinstance(getattr(self, "_sl_alert_last", None), dict):
+            self._sl_alert_last = {}
         self._ensure_setup_bookkeeping()
 
     # ── Broker-readable stop price ──
@@ -1731,6 +1751,155 @@ class XJNBot:
             if math.isfinite(val) and val > 0:
                 return val
         return None
+
+    # ── Verified stop-loss attach ────────────────────────────────────────
+    def _broker_stop_state(self, position_id, symbol="") -> Tuple[str, Optional[float]]:
+        """What the BROKER says about one position's stop.
+
+        Returns (state, price):
+          ("stop", px)    -> a positive broker-side stop exists (PROTECTED)
+          ("none", None)  -> the position is open but carries NO stop
+          ("gone", None)  -> that position is no longer open (nothing to protect)
+          ("unknown", None) -> the read failed; callers must NOT read this as safe
+
+        Fail-UNKNOWN on purpose: an unreadable broker is never reported as
+        "protected", the same rule the verified flatten (§135) uses.
+        """
+        try:
+            rows = self.client.get_open_positions()
+        except Exception as e:
+            self.log.warning(f"stop check: open positions unreadable: {e}")
+            return "unknown", None
+        if rows is None:
+            return "unknown", None
+        want = str(position_id or "")
+        row = None
+        for p in (rows or []):
+            if want and str(self._row_value(p, "id", "positionId") or "") == want:
+                row = p
+                break
+        if row is None and symbol:
+            for p in (rows or []):
+                try:
+                    if self.client._row_matches_symbol(p, symbol):
+                        row = p
+                        break
+                except Exception:
+                    continue
+        if row is None:
+            return "gone", None
+        pid = want or str(self._row_value(row, "id", "positionId") or "")
+        px = self._protective_stop_price(pid, positions=[row])
+        return ("stop", px) if px else ("none", None)
+
+    def _attach_sl_verified(self, pair, position_id, sl, tag="") -> bool:
+        """Write a broker-side stop and PROVE the broker took it.
+
+        Returns True only when a stop is readable back from the broker (or the
+        position is already closed, i.e. there is nothing left to protect).
+        A stop that cannot be verified after MAX_SL_ATTACH_ATTEMPTS is
+        escalated (CRITICAL log + throttled Telegram) instead of being logged
+        and forgotten, and the caller's trade stays tracked so the per-loop
+        safety net keeps retrying.
+        """
+        label = f"[{pair}{('/' + tag) if tag else ''}]"
+        if not sl:
+            self.log.critical(
+                f"🚨 {label} refusing to attach a stop for position "
+                f"{position_id}: no stop price was computed")
+            self._alert_sl_failure(pair, tag, position_id, sl)
+            return False
+        for attempt in range(1, self.MAX_SL_ATTACH_ATTEMPTS + 1):
+            try:
+                ok, msg = self.client.modify_position(
+                    position_id, sl=sl, tp=None, symbol=pair)
+            except Exception as e:
+                ok, msg = False, f"{type(e).__name__}: {e}"
+            state, px = self._broker_stop_state(position_id, symbol=pair)
+            if state == "stop":
+                if attempt > 1 or not ok:
+                    self.log.warning(
+                        f"{label} stop verified on attempt {attempt}/"
+                        f"{self.MAX_SL_ATTACH_ATTEMPTS} "
+                        f"(modify ok={ok} {msg}) — broker stop={px}")
+                return True
+            if state == "gone":
+                # Filled and already gone again (SL hit, TP, EOD flatten).
+                self.log.warning(
+                    f"{label} position {position_id} is already closed — "
+                    f"stop attach skipped (modify ok={ok} {msg})")
+                return True
+            self.log.warning(
+                f"{label} stop NOT visible after attempt {attempt}/"
+                f"{self.MAX_SL_ATTACH_ATTEMPTS} (broker state={state}, "
+                f"modify ok={ok} {msg}, wanted {sl}) — retrying")
+            if attempt < self.MAX_SL_ATTACH_ATTEMPTS:
+                time.sleep(self.SL_ATTACH_RETRY_SEC)
+        self.log.critical(
+            f"🚨 {label} POSITION {position_id} IS UNPROTECTED — stop {sl} could "
+            f"not be verified after {self.MAX_SL_ATTACH_ATTEMPTS} attempts. "
+            f"The bot keeps retrying; SET THE STOP MANUALLY NOW.")
+        self._alert_sl_failure(pair, tag, position_id, sl)
+        return False
+
+    def _alert_sl_failure(self, pair, tag, position_id, sl):
+        """Telegram 🚨 for an unverified stop — at most once per pair/slot per
+        SL_ALERT_COOLDOWN_SEC, so a broken attach is loud without letting the
+        3-second loop turn the channel into a flood."""
+        if not isinstance(getattr(self, "_sl_alert_last", None), dict):
+            self._sl_alert_last = {}
+        key = f"{tag or 'sl'}|{pair}"
+        now_t = time.time()
+        if now_t - self._sl_alert_last.get(key, 0.0) < self.SL_ALERT_COOLDOWN_SEC:
+            return
+        self._sl_alert_last[key] = now_t
+        self.tg.send(
+            f"🚨 {pair} POSITION IS UNPROTECTED\n"
+            f"Slot: {tag or 'n/a'} | position {position_id} | stop {sl}\n"
+            f"No broker-side stop could be verified after "
+            f"{self.MAX_SL_ATTACH_ATTEMPTS} attempts. The bot keeps retrying — "
+            f"SET THE STOP MANUALLY NOW.")
+
+    def _ensure_open_trades_protected(self):
+        """Every-loop safety net: no tracked OPEN trade may sit without a
+        broker-side stop.
+
+        The fill-time attach can fail (rejected edit, transient API error) and
+        nothing else revisits it — the reconcile/adoption path runs ONCE per
+        process, so a long-lived container would never come back to the
+        position. Throttled per pair/slot so an unreachable broker cannot turn
+        the 3-second loop into a request storm.
+        """
+        if not isinstance(getattr(self, "_sl_repair_next_at", None), dict):
+            self._sl_repair_next_at = {}
+        now_t = time.time()
+        books = ((getattr(self, "trades", None) or {}, "xjn"),
+                 (getattr(self, "orb_trades", None) or {}, "orb"))
+        for book, slot in books:
+            for pair, t in list(book.items()):
+                if not t or not t.get("open"):
+                    continue
+                target = t.get("sl")
+                if not target:
+                    continue
+                key = f"{slot}|{pair}"
+                if now_t < self._sl_repair_next_at.get(key, 0.0):
+                    continue
+                state, px = self._broker_stop_state(t.get("position_id"), symbol=pair)
+                if state in ("stop", "gone"):
+                    continue
+                self._sl_repair_next_at[key] = now_t + self.SL_REPAIR_INTERVAL_SEC
+                if state == "unknown":
+                    self.log.warning(
+                        f"[{pair}/{slot}] stop state unreadable — not assuming it "
+                        f"is protected; re-checking in "
+                        f"{self.SL_REPAIR_INTERVAL_SEC:.0f}s")
+                    continue
+                self.log.warning(
+                    f"[{pair}/{slot}] open position {t.get('position_id')} has NO "
+                    f"broker-side stop — re-attaching {target}")
+                self._attach_sl_verified(pair, t.get("position_id"), target,
+                                        tag=f"{slot}-repair")
 
     def _levels_for_recovery(self, pair: str) -> Optional[Dict]:
         df = self.client.get_candles_ml(pair, 5, 2000)
@@ -1907,10 +2076,15 @@ class XJNBot:
                     except (TypeError, ValueError):
                         pass
                 if not has_sl:
-                    ok, msg = self.client.modify_position(position_id, sl=sl0, tp=None, symbol=pair)
-                    if not ok:
-                        self.log.error(f"[{pair}] ORB SL attach failed during adoption: {msg}")
-                        self.tg.send(f"🛑 {pair}: ORB SL attach failed during adoption")
+                    if not self._attach_sl_verified(pair, position_id, sl0,
+                                                    tag="orb-adopt"):
+                        self.log.error(
+                            f"[{pair}] ORB SL attach NOT verified during adoption "
+                            f"(retried {self.MAX_SL_ATTACH_ATTEMPTS}x) — position "
+                            f"{position_id} is UNPROTECTED")
+                        self.tg.send(
+                            f"🛑 {pair}: ORB SL attach failed during adoption — "
+                            f"retrying until a stop is verified")
                         return False
                 if previously_tracked_orb.get(pair) != position_id:
                     self.log.warning(
@@ -2031,10 +2205,15 @@ class XJNBot:
                     pass
             if not has_sl:
                 attach_sl = tp1 if tp1_done else sl
-                ok, msg = self.client.modify_position(position_id, sl=attach_sl, tp=None, symbol=pair)
-                if not ok:
-                    self.log.error(f"[{pair}] SL attach failed during adoption: {msg}")
-                    self.tg.send(f"🛑 {pair}: SL attach failed during adoption")
+                if not self._attach_sl_verified(pair, position_id, attach_sl,
+                                                tag="xjn-adopt"):
+                    self.log.error(
+                        f"[{pair}] SL attach NOT verified during adoption "
+                        f"(retried {self.MAX_SL_ATTACH_ATTEMPTS}x) — position "
+                        f"{position_id} is UNPROTECTED")
+                    self.tg.send(
+                        f"🛑 {pair}: SL attach failed during adoption — retrying "
+                        f"until a stop is verified")
                     return False
 
             if previously_tracked.get(pair) != position_id:
@@ -2742,13 +2921,14 @@ class XJNBot:
             "full_qty":    None,
             "open":        True,
         }
-        ok, msg = self.client.modify_position(position_id, sl=sl0, tp=None, symbol=pair)
+        armed = self._attach_sl_verified(pair, position_id, sl0, tag="orb")
         self.log.info(
             f"✅ ORB FILLED {direction.upper()} {pair} | entry={entry:.4f} "
-            f"SL={sl0:.4f} TP={tp:.4f} | modify={ok} {msg}")
+            f"SL={sl0:.4f} TP={tp:.4f} | sl_verified={armed}")
         self.tg.send(
             f"✅ {pair} ORB {direction.upper()} filled @ {entry:.4f}\n"
-            f"SL {sl0:.4f} | TP {tp:.4f} (single 2R)")
+            f"SL {sl0:.4f} | TP {tp:.4f} (single 2R)"
+            + ("" if armed else "\n🚨 STOP NOT VERIFIED — retrying every loop"))
 
     def _manage_orb_trades(self, balance):
         """Per-bar ORB management: single TP at 2R, EOD flatten, external close."""
@@ -2954,16 +3134,19 @@ class XJNBot:
             "full_qty":    None,      # resolved from the live position
             "open":        True,
         }
-        # Arm SL via modify (works without positionId too — the client looks the
-        # position up by symbol if the id is empty). TP1/TP2 are managed in
-        # _manage_trades (TP1: close 25% + SL→TP1; TP2: close the runner).
-        ok, msg = self.client.modify_position(position_id, sl=sl0, tp=None, symbol=pair)
+        # Arm the SL through the VERIFIED attach (works without positionId too —
+        # the client looks the position up by symbol if the id is empty). The
+        # trade is already stored above, so even a stop the broker refuses still
+        # leaves the position under management (TP1/TP2/EOD in _manage_trades)
+        # and visible to _ensure_open_trades_protected()'s every-loop repair.
+        armed = self._attach_sl_verified(pair, position_id, sl0, tag="xjn")
         self.log.info(
             f"✅ FILLED {direction.upper()} {pair} | entry={entry:.4f} "
-            f"SL={sl0:.4f} TP1={tp1:.4f} TP2={tp2:.4f} | modify={ok} {msg}")
+            f"SL={sl0:.4f} TP1={tp1:.4f} TP2={tp2:.4f} | sl_verified={armed}")
         self.tg.send(
             f"✅ {pair} {direction.upper()} filled @ {entry:.4f}\n"
-            f"SL {sl0:.4f} | TP1 {tp1:.4f} (close 25%) → SL→TP1 → TP2 {tp2:.4f}")
+            f"SL {sl0:.4f} | TP1 {tp1:.4f} (close 25%) → SL→TP1 → TP2 {tp2:.4f}"
+            + ("" if armed else "\n🚨 STOP NOT VERIFIED — retrying every loop"))
 
     def _record_close(self, pair, won):
         """Update the per-pair loss streak when a trade closes (skip-2 filter)."""
@@ -3804,6 +3987,11 @@ class XJNBot:
                 # ago is consumed as a trade, not confused with a cancellation.
                 self._sync_fills_and_arm(balance)
                 self._sync_orb_fills_and_arm(balance)
+                # Verified-protection net: a fill-time stop attach can fail (or
+                # never be revisited once the process has reconciled), so every
+                # tracked open trade is re-checked against the broker and
+                # re-armed while the broker shows no stop on it.
+                self._ensure_open_trades_protected()
                 self._enforce_disabled_slots()
                 self._enforce_entry_cutoff()   # §60: kill late unfilled stops
                 self._enforce_orb_cutoff()
