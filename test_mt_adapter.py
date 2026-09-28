@@ -69,11 +69,16 @@ class StubMT:
         return True, "ok"
 
     def edit_position(self, position_id, symbol, side, volume, sl=0.0, tp=0.0):
+        # Match-Trader's `position/edit` is a FULL-STATE replace: BOTH slPrice
+        # and tpPrice are always carried and 0 means "no level of this kind".
+        # Model that exactly. Modelling it as a PATCH ("0 means leave alone") is
+        # what hid the adapter's `None -> 0` bug — verified live on demo
+        # 2026-09-28: set a take-profit, edit with tpPrice=0, target gone.
         self.edits.append((position_id, symbol, side, volume, sl, tp))
         for p in self.positions:
             if str(p.get("id")) == str(position_id):
-                p["stopLoss"] = sl or p.get("stopLoss")
-                p["takeProfit"] = tp or p.get("takeProfit")
+                p["stopLoss"] = sl
+                p["takeProfit"] = tp
         return True, "ok"
 
     def close_partially(self, position_id, volume, symbol, side):
@@ -191,6 +196,50 @@ def test_modify_close():
     check("qty 0 → full close", ok and a._mt.closes[-1][0] == "pos1")
 
 
+def test_modify_preserves_untouched_level():
+    """A `None` argument must become the broker's CURRENT level, not 0.
+
+    TradeLocker PATCHes the position and simply omits an omitted key, so its
+    `None` genuinely means "leave it alone". Match-Trader always sends both
+    levels, so the adapter has to do the translation — otherwise every stop
+    edit silently DELETES a broker take-profit. That was a real live bug: the
+    fill-time attach, the TP1 -> +1R stop move and the every-loop repair all
+    pass `tp=None`.
+    """
+    print("adapter: modify_position preserves the level it was not given:")
+    a = mk()
+    a._mt.positions = [{"id": "pos1", "symbol": "XAUUSD", "volume": "0.04",
+                        "side": "buy", "openPrice": "2412.55",
+                        "stopLoss": "2405.0", "takeProfit": "2430.0"}]
+    # 1) move the STOP only -> the take-profit must survive
+    ok, _ = a.modify_position("pos1", sl=2400.0, symbol="XAUUSD")
+    row = a._mt.positions[0]
+    check("stop-only edit moves the stop",
+          ok and abs(row["stopLoss"] - 2400.0) < 1e-9, str(row))
+    check("stop-only edit PRESERVES the broker take-profit",
+          abs(float(row["takeProfit"] or 0) - 2430.0) < 1e-9,
+          f"takeProfit={row.get('takeProfit')!r} — 0/None here IS the bug")
+    # 2) set a TARGET only -> the stop must survive
+    ok, _ = a.modify_position("pos1", tp=2440.0, symbol="XAUUSD")
+    row = a._mt.positions[0]
+    check("target-only edit sets the target",
+          ok and abs(row["takeProfit"] - 2440.0) < 1e-9, str(row))
+    check("target-only edit PRESERVES the broker stop",
+          abs(float(row["stopLoss"] or 0) - 2400.0) < 1e-9, str(row))
+    # 3) both given -> both land, and the wire payload carries both numbers
+    ok, _ = a.modify_position("pos1", sl=2395.0, tp=2450.0, symbol="XAUUSD")
+    check("both levels written in one edit",
+          ok and a._mt.edits[-1][4:] == (2395.0, 2450.0), str(a._mt.edits[-1]))
+    # 4) an EXPLICIT 0 still clears a level — removal stays possible
+    ok, _ = a.modify_position("pos1", sl=0.0, tp=0.0, symbol="XAUUSD")
+    row = a._mt.positions[0]
+    check("an explicit 0 still CLEARS (removal is not lost)",
+          ok and not row["stopLoss"] and not row["takeProfit"], str(row))
+    # 5) both None is still a genuine no-op
+    ok, msg = a.modify_position("pos1", symbol="XAUUSD")
+    check("both None -> noop, no broker call", ok and msg == "noop", msg)
+
+
 def test_close_all():
     print("adapter: close_all_positions (MT has no endpoint — per-position):")
     a = mk()
@@ -231,6 +280,7 @@ def main():
     test_place_and_cancel()
     test_fill_detection_history()
     test_modify_close()
+    test_modify_preserves_untouched_level()
     test_close_all()
     test_count_cap_support()
     test_fail_closed()

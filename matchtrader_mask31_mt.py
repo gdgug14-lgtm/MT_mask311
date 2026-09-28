@@ -1431,6 +1431,9 @@ class XJNBot:
         # (see _attach_sl_verified / _ensure_open_trades_protected).
         self._sl_repair_next_at: Dict[str, float] = {}
         self._sl_alert_last: Dict[str, float] = {}
+        # Separate throttle for the optional take-profit backstop, so a missing
+        # target cannot consume the stop's alert budget (and vice versa).
+        self._tp_alert_last: Dict[str, float] = {}
 
     # ── Broker specs (all REAL, fetched live) ──
     def _fetch_specs(self):
@@ -1702,31 +1705,43 @@ class XJNBot:
             self._sl_repair_next_at = {}
         if not isinstance(getattr(self, "_sl_alert_last", None), dict):
             self._sl_alert_last = {}
+        if not isinstance(getattr(self, "_tp_alert_last", None), dict):
+            self._tp_alert_last = {}
         self._ensure_setup_bookkeeping()
 
-    # ── Broker-readable stop price ──
-    def _protective_stop_price(self, position_id, positions=None, orders=None,
-                               pos_row=None) -> Optional[float]:
-        """The live stop price of one broker position, or None.
+    # ── Broker-readable protective levels ───────────────────────────────
+    # Field names that carry each level, first on the POSITION row itself and
+    # then on a protective child order. Match-Trader keeps BOTH the stop and the
+    # take-profit INLINE on the position row (`stopLoss` / `takeProfit`) and
+    # creates no protective child order for them — verified live 2026-09-28. The
+    # child-order scan is the TradeLocker-era fallback and is kept because it is
+    # harmless and still correct where a child order does exist.
+    LEVEL_KEYS = {
+        "sl": (("stopLoss", "stopLossPrice", "sl"), ("stopPrice", "price")),
+        "tp": (("takeProfit", "takeProfitPrice", "tp"),
+               ("takeProfit", "takeProfitPrice", "price")),
+    }
 
-        TradeLocker's POSITION row exposes only `stopLossId` — the PRICE lives on
-        the protective child order (the same reason its order history has no
-        P&L field). Reading only the position row is why a restart could not see
-        that TP1 had already landed: it closed a second 25% slice and then
-        re-issued an SL move the broker answered with "Nothing to change."
-        (live 2026-09-15 USDJPY: 0.01 closed at 05:28 and again at 06:58, plus
-        ~55 error lines per hour).
+    def _protective_level_price(self, position_id, positions=None, orders=None,
+                                pos_row=None, kind: str = "sl") -> Optional[float]:
+        """The live price of one protective level on one broker position.
+
+        Reads the position row first, then falls back to the protective child
+        order that carries `positionId == this position`. Returns None when the
+        level is absent — and also when it cannot be read, so callers must treat
+        None as "not proven present" rather than as "known absent".
         """
         want = str(position_id or "")
         if not want:
             return None
-        # 1) numeric SL fields on the position row itself, when present.
+        pos_keys, order_keys = self.LEVEL_KEYS.get(kind, self.LEVEL_KEYS["sl"])
+        # 1) numeric level fields on the position row itself, when present.
         if pos_row is None:
             for p in (positions or []):
                 if str(self._row_value(p, "id", "positionId") or "") == want:
                     pos_row = p
                     break
-        for k in ("stopLoss", "stopLossPrice", "sl"):
+        for k in pos_keys:
             v = self._row_value(pos_row or {}, k)
             try:
                 val = float(v)
@@ -1743,24 +1758,44 @@ class XJNBot:
         for o in orders:
             if str(self._row_value(o, "positionId", "positionID") or "") != want:
                 continue
-            v = self._row_value(o, "stopPrice", "price")
-            try:
-                val = float(v)
-            except (TypeError, ValueError):
-                continue
-            if math.isfinite(val) and val > 0:
-                return val
+            for k in order_keys:
+                v = self._row_value(o, k)
+                try:
+                    val = float(v)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(val) and val > 0:
+                    return val
         return None
 
-    # ── Verified stop-loss attach ────────────────────────────────────────
-    def _broker_stop_state(self, position_id, symbol="") -> Tuple[str, Optional[float]]:
-        """What the BROKER says about one position's stop.
+    def _protective_stop_price(self, position_id, positions=None, orders=None,
+                               pos_row=None) -> Optional[float]:
+        """The live stop price of one broker position, or None.
 
-        Returns (state, price):
-          ("stop", px)    -> a positive broker-side stop exists (PROTECTED)
-          ("none", None)  -> the position is open but carries NO stop
-          ("gone", None)  -> that position is no longer open (nothing to protect)
-          ("unknown", None) -> the read failed; callers must NOT read this as safe
+        TradeLocker's POSITION row exposes only `stopLossId` — the PRICE lives on
+        the protective child order (the same reason its order history has no
+        P&L field). Reading only the position row is why a restart could not see
+        that TP1 had already landed: it closed a second 25% slice and then
+        re-issued an SL move the broker answered with "Nothing to change."
+        (live 2026-09-15 USDJPY: 0.01 closed at 05:28 and again at 06:58, plus
+        ~55 error lines per hour).
+        """
+        return self._protective_level_price(position_id, positions, orders,
+                                            pos_row, kind="sl")
+
+    def _protective_tp_price(self, position_id, positions=None, orders=None,
+                             pos_row=None) -> Optional[float]:
+        """The live take-profit price of one broker position, or None."""
+        return self._protective_level_price(position_id, positions, orders,
+                                            pos_row, kind="tp")
+
+    # ── Verified protection (stop + take-profit backstop) ────────────────
+    def _broker_position_row(self, position_id, symbol="") -> Tuple[str, Optional[Dict]]:
+        """Locate ONE position row on the broker.
+
+        ("ok", row)      -> found
+        ("gone", None)   -> not open any more (nothing left to protect)
+        ("unknown", None)-> the READ FAILED; callers must NOT read this as safe
 
         Fail-UNKNOWN on purpose: an unreadable broker is never reported as
         "protected", the same rule the verified flatten (§135) uses.
@@ -1768,7 +1803,7 @@ class XJNBot:
         try:
             rows = self.client.get_open_positions()
         except Exception as e:
-            self.log.warning(f"stop check: open positions unreadable: {e}")
+            self.log.warning(f"position check: open positions unreadable: {e}")
             return "unknown", None
         if rows is None:
             return "unknown", None
@@ -1788,11 +1823,60 @@ class XJNBot:
                     continue
         if row is None:
             return "gone", None
-        pid = want or str(self._row_value(row, "id", "positionId") or "")
-        px = self._protective_stop_price(pid, positions=[row])
-        return ("stop", px) if px else ("none", None)
+        return "ok", row
 
-    def _attach_sl_verified(self, pair, position_id, sl, tag="") -> bool:
+    def _broker_level_state(self, position_id, symbol: str, kind: str,
+                            ok_name: str) -> Tuple[str, Optional[float]]:
+        """Read one protective level off the broker. `ok_name` is the state
+        string meaning "present" ("stop" for SL, "tp" for TP)."""
+        state, row = self._broker_position_row(position_id, symbol=symbol)
+        if state != "ok":
+            return state, None
+        pid = str(position_id or "") or str(self._row_value(row, "id", "positionId") or "")
+        px = self._protective_level_price(pid, positions=[row], kind=kind)
+        return (ok_name, px) if px else ("none", None)
+
+    def _broker_stop_state(self, position_id, symbol="") -> Tuple[str, Optional[float]]:
+        """What the BROKER says about one position's stop.
+
+        Returns (state, price):
+          ("stop", px)    -> a positive broker-side stop exists (PROTECTED)
+          ("none", None)  -> the position is open but carries NO stop
+          ("gone", None)  -> that position is no longer open (nothing to protect)
+          ("unknown", None) -> the read failed; callers must NOT read this as safe
+        """
+        return self._broker_level_state(position_id, symbol, "sl", "stop")
+
+    def _broker_tp_state(self, position_id, symbol="") -> Tuple[str, Optional[float]]:
+        """What the BROKER says about one position's take-profit backstop.
+
+        Same four states as `_broker_stop_state`, with ("tp", px) meaning a
+        positive broker-side take-profit exists. "none" is NOT an emergency —
+        the take-profit is optional protection that only pays when the bot is
+        not alive to close the runner itself.
+        """
+        return self._broker_level_state(position_id, symbol, "tp", "tp")
+
+    def _broker_protection_state(self, position_id, symbol="") -> Tuple[
+            str, Optional[float], str, Optional[float]]:
+        """Stop AND take-profit state for one position from a SINGLE read.
+
+        Returns (sl_state, sl_px, tp_state, tp_px) using the same state names as
+        `_broker_stop_state` / `_broker_tp_state`. The every-loop net uses this
+        so checking one open position costs one open-positions query, not three.
+        """
+        state, row = self._broker_position_row(position_id, symbol=symbol)
+        if state != "ok":
+            return state, None, state, None
+        pid = str(position_id or "") or str(self._row_value(row, "id", "positionId") or "")
+        sl = self._protective_level_price(pid, positions=[row], kind="sl")
+        tp = self._protective_level_price(pid, positions=[row], kind="tp")
+        sl_state, sl_px = ("stop", sl) if sl else ("none", None)
+        tp_state, tp_px = ("tp", tp) if tp else ("none", None)
+        return sl_state, sl_px, tp_state, tp_px
+
+    def _attach_sl_verified(self, pair, position_id, sl, tag="", tp=None,
+                            tp_tol=None) -> bool:
         """Write a broker-side stop and PROVE the broker took it.
 
         Returns True only when a stop is readable back from the broker (or the
@@ -1801,6 +1885,11 @@ class XJNBot:
         escalated (CRITICAL log + throttled Telegram) instead of being logged
         and forgotten, and the caller's trade stays tracked so the per-loop
         safety net keeps retrying.
+
+        `tp` optionally adds the broker-side take-profit BACKSTOP. It is
+        attempted only once the stop above is already verified, and its own
+        result cannot change this method's — the stop is the safety-critical
+        level, the take-profit is upside insurance for a dead bot.
         """
         label = f"[{pair}{('/' + tag) if tag else ''}]"
         if not sl:
@@ -1811,6 +1900,10 @@ class XJNBot:
             return False
         for attempt in range(1, self.MAX_SL_ATTACH_ATTEMPTS + 1):
             try:
+                # tp=None on purpose, even when a backstop was requested: this
+                # payload must carry a stop and NOTHING ELSE, so a broker that
+                # dislikes the target can never reject the write that protects
+                # the position. The target gets its own, later, fail-soft write.
                 ok, msg = self.client.modify_position(
                     position_id, sl=sl, tp=None, symbol=pair)
             except Exception as e:
@@ -1822,6 +1915,8 @@ class XJNBot:
                         f"{label} stop verified on attempt {attempt}/"
                         f"{self.MAX_SL_ATTACH_ATTEMPTS} "
                         f"(modify ok={ok} {msg}) — broker stop={px}")
+                # Stop is PROVEN in place; now the optional upside backstop.
+                self._attach_tp_verified(pair, position_id, tp, tag=tag, tol=tp_tol)
                 return True
             if state == "gone":
                 # Filled and already gone again (SL hit, TP, EOD flatten).
@@ -1842,12 +1937,127 @@ class XJNBot:
         self._alert_sl_failure(pair, tag, position_id, sl)
         return False
 
+    def _attach_tp_verified(self, pair, position_id, tp, tag="", tol=None) -> bool:
+        """Attach a broker-side TAKE-PROFIT and prove the broker took it.
+
+        This is a BACKSTOP, not the primary exit. The bot still banks TP1 (25%
+        partial + stop to +1R) and closes the runner to TP2 itself, so while the
+        bot is alive a live take-profit changes nothing. What it buys is that a
+        runner whose bot has died still pays at target instead of riding all the
+        way back to the stop.
+
+        Fail-SOFT by design: a take-profit is optional protection, so a failure
+        here is logged and alerted but NEVER allowed to invalidate the stop that
+        was just verified. It also re-passes the LIVE stop on every write, so
+        this can never clear the stop while adding the target.
+        """
+        if not tp:
+            return True
+        label = f"[{pair}{('/' + tag) if tag else ''}]"
+        # Never edit a stop away while adding a target: re-read it and pass it
+        # back explicitly rather than relying on the adapter to preserve it.
+        sl_state, sl_px = self._broker_stop_state(position_id, symbol=pair)
+        if sl_state == "gone":
+            return True
+        if sl_state != "stop":
+            self.log.warning(
+                f"{label} skipping take-profit backstop {tp} for position "
+                f"{position_id}: the stop is not verified (state={sl_state}) — "
+                f"protection first, target second")
+            return False
+        state, px = self._broker_tp_state(position_id, symbol=pair)
+        if state == "gone":
+            return True
+        if state == "tp" and px is not None and (
+                tol is None or abs(float(px) - float(tp)) <= tol):
+            return True   # already there — never needlessly touch a live target
+        for attempt in range(1, self.MAX_SL_ATTACH_ATTEMPTS + 1):
+            try:
+                ok, msg = self.client.modify_position(
+                    position_id, sl=sl_px, tp=tp, symbol=pair)
+            except Exception as e:
+                ok, msg = False, f"{type(e).__name__}: {e}"
+            state, px = self._broker_tp_state(position_id, symbol=pair)
+            if state in ("tp", "gone"):
+                if attempt > 1 or not ok:
+                    self.log.warning(
+                        f"{label} take-profit verified on attempt {attempt}/"
+                        f"{self.MAX_SL_ATTACH_ATTEMPTS} "
+                        f"(modify ok={ok} {msg}) — broker TP={px}")
+                return True
+            self.log.warning(
+                f"{label} take-profit NOT visible after attempt {attempt}/"
+                f"{self.MAX_SL_ATTACH_ATTEMPTS} (broker state={state}, "
+                f"modify ok={ok} {msg}, wanted {tp}) — retrying")
+            if attempt < self.MAX_SL_ATTACH_ATTEMPTS:
+                time.sleep(self.SL_ATTACH_RETRY_SEC)
+        self.log.error(
+            f"{label} could not verify a broker take-profit {tp} after "
+            f"{self.MAX_SL_ATTACH_ATTEMPTS} attempts. The STOP is in place, so "
+            f"the position stays protected; the runner will only pay while this "
+            f"bot is alive. The every-loop net keeps retrying.")
+        self._alert_tp_failure(pair, tag, position_id, tp)
+        return False
+
+    def _alert_tp_failure(self, pair, tag, position_id, tp):
+        """Telegram ⚠️ for an unverified take-profit backstop.
+
+        Deliberately a WARNING, not the stop's 🚨: the stop is verified, so the
+        loss side is already capped — this only means the runner would not be
+        banked at target if the bot stopped running. Same throttle as the stop
+        alert so the 3-second loop cannot flood the channel.
+        """
+        if not isinstance(getattr(self, "_tp_alert_last", None), dict):
+            self._tp_alert_last = {}
+        key = f"tp|{tag or 'sl'}|{pair}"
+        now_t = time.time()
+        if now_t - self._tp_alert_last.get(key, 0.0) < self.SL_ALERT_COOLDOWN_SEC:
+            return
+        self._tp_alert_last[key] = now_t
+        self.tg.send(
+            f"⚠️ {pair} take-profit backstop NOT verified\n"
+            f"Slot: {tag or 'n/a'} | position {position_id} | target {tp}\n"
+            f"The STOP is verified, so the position is protected — but the "
+            f"runner would only pay while the bot is alive. The bot keeps "
+            f"retrying every loop.")
+
+    @staticmethod
+    def _tp_target(t) -> Optional[float]:
+        """The broker-side take-profit BACKSTOP price for a tracked trade.
+
+        TP2 for the X-J-N slot (the runner's real target — the pre-TP1 book
+        aims at TP2 as well, and a same-bar TP1+TP2 gap is already closed at
+        TP2 by `_manage_trades`). The ORB slot has a single `tp`. Returns None
+        for state written by an older bot that has neither.
+        """
+        for k in ("tp2", "tp"):
+            try:
+                v = float(t.get(k))
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(v) and v > 0:
+                return v
+        return None
+
+    @staticmethod
+    def _tp_tol(t) -> Optional[float]:
+        """Match tolerance for an existing broker take-profit: a tenth of the
+        stop distance, the same slack the adoption paths use, so a
+        broker-rounded price still counts as the target we asked for."""
+        try:
+            sd = float(t.get("stop_dist"))
+        except (TypeError, ValueError):
+            return None
+        return 0.10 * sd if math.isfinite(sd) and sd > 0 else None
+
     def _alert_sl_failure(self, pair, tag, position_id, sl):
         """Telegram 🚨 for an unverified stop — at most once per pair/slot per
         SL_ALERT_COOLDOWN_SEC, so a broken attach is loud without letting the
         3-second loop turn the channel into a flood."""
         if not isinstance(getattr(self, "_sl_alert_last", None), dict):
             self._sl_alert_last = {}
+        if not isinstance(getattr(self, "_tp_alert_last", None), dict):
+            self._tp_alert_last = {}
         key = f"{tag or 'sl'}|{pair}"
         now_t = time.time()
         if now_t - self._sl_alert_last.get(key, 0.0) < self.SL_ALERT_COOLDOWN_SEC:
@@ -1862,13 +2072,18 @@ class XJNBot:
 
     def _ensure_open_trades_protected(self):
         """Every-loop safety net: no tracked OPEN trade may sit without a
-        broker-side stop.
+        broker-side stop, and every live runner keeps its TP2 backstop.
 
         The fill-time attach can fail (rejected edit, transient API error) and
         nothing else revisits it — the reconcile/adoption path runs ONCE per
         process, so a long-lived container would never come back to the
         position. Throttled per pair/slot so an unreachable broker cannot turn
         the 3-second loop into a request storm.
+
+        The take-profit half is the OPTIONAL backstop: the bot is still the
+        primary exit, so a missing target is repaired quietly (WARNING, not the
+        stop's CRITICAL) and never blocks the stop check above it. It is
+        re-checked here because a partial close can drop the inline level.
         """
         if not isinstance(getattr(self, "_sl_repair_next_at", None), dict):
             self._sl_repair_next_at = {}
@@ -1885,21 +2100,50 @@ class XJNBot:
                 key = f"{slot}|{pair}"
                 if now_t < self._sl_repair_next_at.get(key, 0.0):
                     continue
-                state, px = self._broker_stop_state(t.get("position_id"), symbol=pair)
-                if state in ("stop", "gone"):
+                # One read answers both levels (request economy: this runs every
+                # loop, for every tracked trade, on both books).
+                state, px, tp_state, tp_px = self._broker_protection_state(
+                    t.get("position_id"), symbol=pair)
+                if state == "gone":
                     continue
-                self._sl_repair_next_at[key] = now_t + self.SL_REPAIR_INTERVAL_SEC
                 if state == "unknown":
+                    self._sl_repair_next_at[key] = now_t + self.SL_REPAIR_INTERVAL_SEC
                     self.log.warning(
                         f"[{pair}/{slot}] stop state unreadable — not assuming it "
                         f"is protected; re-checking in "
                         f"{self.SL_REPAIR_INTERVAL_SEC:.0f}s")
                     continue
+                if state == "none":
+                    self._sl_repair_next_at[key] = now_t + self.SL_REPAIR_INTERVAL_SEC
+                    self.log.warning(
+                        f"[{pair}/{slot}] open position {t.get('position_id')} has NO "
+                        f"broker-side stop — re-attaching {target}")
+                    self._attach_sl_verified(pair, t.get("position_id"), target,
+                                             tag=f"{slot}-repair",
+                                             tp=self._tp_target(t),
+                                             tp_tol=self._tp_tol(t))
+                    continue
+                # Stop is verified. Keep the optional upside backstop alive too.
+                tp_target = self._tp_target(t)
+                if not tp_target:
+                    continue
+                tol = self._tp_tol(t)
+                if tp_state == "tp" and tp_px is not None and (
+                        tol is None or abs(tp_px - tp_target) <= tol):
+                    continue
+                if tp_state == "unknown":
+                    self._sl_repair_next_at[key] = now_t + self.SL_REPAIR_INTERVAL_SEC
+                    self.log.warning(
+                        f"[{pair}/{slot}] take-profit state unreadable — the stop "
+                        f"is verified, so the position is protected; re-checking "
+                        f"in {self.SL_REPAIR_INTERVAL_SEC:.0f}s")
+                    continue
+                self._sl_repair_next_at[key] = now_t + self.SL_REPAIR_INTERVAL_SEC
                 self.log.warning(
-                    f"[{pair}/{slot}] open position {t.get('position_id')} has NO "
-                    f"broker-side stop — re-attaching {target}")
-                self._attach_sl_verified(pair, t.get("position_id"), target,
-                                        tag=f"{slot}-repair")
+                    f"[{pair}/{slot}] open position {t.get('position_id')} has no "
+                    f"broker-side take-profit — re-attaching backstop {tp_target}")
+                self._attach_tp_verified(pair, t.get("position_id"), tp_target,
+                                         tag=f"{slot}-tp-repair", tol=tol)
 
     def _levels_for_recovery(self, pair: str) -> Optional[Dict]:
         df = self.client.get_candles_ml(pair, 5, 2000)
@@ -1934,6 +2178,67 @@ class XJNBot:
         ref = orb_lv["high"] if direction == "long" else orb_lv["low"]
         return "orb" if abs(price - ref) <= tol else "xjn"
 
+    def _audit_broker_protection(self, positions, orders) -> None:
+        """Boot-time, READ-ONLY census of what the broker is actually holding.
+
+        §138.4: roughly HALF of the recent closed positions carried
+        `stopLoss = 0` at close, so the §136 naked position was not a one-off.
+        This reports the TRUE starting state BEFORE reconciliation adopts or
+        attaches anything, so the operator can see how widespread it is. It
+        changes no position and no order — reconciliation does the repairing.
+        """
+        rows = list(positions or [])
+        if not rows:
+            self.log.info("protection audit: no open positions at boot")
+            return
+        # Positions the loaded state believed it was managing. Any of those with
+        # no broker stop is the §136 signature: tracked, and unprotected.
+        tracked_ids = set()
+        for book in (getattr(self, "trades", None) or {},
+                     getattr(self, "orb_trades", None) or {}):
+            for t in book.values():
+                if t and t.get("open") and t.get("position_id"):
+                    tracked_ids.add(str(t["position_id"]))
+        naked, tpless, tracked_naked = [], [], []
+        try:
+            for pos in rows:
+                pid = str(self._row_value(pos, "id", "positionId") or "")
+                try:
+                    pair = self._match_pair(pos)
+                except Exception:
+                    pair = None
+                pair = pair or str(self._row_value(pos, "symbol") or "?")
+                sl = self._protective_stop_price(pid, positions=[pos], orders=orders)
+                tp = self._protective_tp_price(pid, positions=[pos], orders=orders)
+                if not sl:
+                    naked.append(f"{pair}#{pid}")
+                    if pid in tracked_ids:
+                        tracked_naked.append(f"{pair}#{pid}")
+                if not tp:
+                    tpless.append(f"{pair}#{pid}")
+        except Exception as e:
+            self.log.warning(f"protection audit could not complete: {e}")
+            return
+        self.log.info(
+            f"protection audit: {len(rows)} open position(s) | "
+            f"{len(naked)} WITHOUT a broker stop | "
+            f"{len(tpless)} without a take-profit backstop | "
+            f"{len(tracked_naked)} of those were already tracked")
+        if not naked:
+            return
+        self.log.warning(
+            f"🚨 protection audit: NO BROKER STOP on {', '.join(naked)} "
+            f"— reconciliation attaches one now")
+        shown = ", ".join(naked[:8])
+        self.tg.send(
+            f"🔎 Protection audit at boot\n"
+            f"{len(rows)} open position(s); {len(naked)} carried NO broker stop:\n"
+            f"{shown}"
+            + (f"\n(+{len(naked) - 8} more)" if len(naked) > 8 else "")
+            + (f"\n{len(tracked_naked)} were positions the bot thought it was "
+               f"managing." if tracked_naked else "")
+            + "\nStops are being attached now.")
+
     def _reconcile_broker_state(self) -> bool:
         """Make local trade/order state match the broker on startup.
 
@@ -1947,6 +2252,9 @@ class XJNBot:
         if positions is None or orders is None:
             self.log.error("Broker reconciliation skipped: positions/orders query failed")
             return False
+        # §138.4 — read-only census BEFORE anything is adopted or attached, so the
+        # reported state is the broker's own and not one we just repaired.
+        self._audit_broker_protection(positions, orders)
         # A filled stop can gap materially away from its requested entry price.
         # Keep its originating order available so slot classification below uses
         # the stop price, not the slipped fill price.
@@ -2077,7 +2385,8 @@ class XJNBot:
                         pass
                 if not has_sl:
                     if not self._attach_sl_verified(pair, position_id, sl0,
-                                                    tag="orb-adopt"):
+                                                    tag="orb-adopt", tp=tp,
+                                                    tp_tol=0.10 * stop_dist):
                         self.log.error(
                             f"[{pair}] ORB SL attach NOT verified during adoption "
                             f"(retried {self.MAX_SL_ATTACH_ATTEMPTS}x) — position "
@@ -2206,7 +2515,8 @@ class XJNBot:
             if not has_sl:
                 attach_sl = tp1 if tp1_done else sl
                 if not self._attach_sl_verified(pair, position_id, attach_sl,
-                                                tag="xjn-adopt"):
+                                                tag="xjn-adopt", tp=tp2,
+                                                tp_tol=0.10 * stop_dist):
                     self.log.error(
                         f"[{pair}] SL attach NOT verified during adoption "
                         f"(retried {self.MAX_SL_ATTACH_ATTEMPTS}x) — position "
@@ -2921,7 +3231,8 @@ class XJNBot:
             "full_qty":    None,
             "open":        True,
         }
-        armed = self._attach_sl_verified(pair, position_id, sl0, tag="orb")
+        armed = self._attach_sl_verified(pair, position_id, sl0, tag="orb",
+                                         tp=tp, tp_tol=0.10 * stop_dist)
         self.log.info(
             f"✅ ORB FILLED {direction.upper()} {pair} | entry={entry:.4f} "
             f"SL={sl0:.4f} TP={tp:.4f} | sl_verified={armed}")
@@ -3139,7 +3450,8 @@ class XJNBot:
         # trade is already stored above, so even a stop the broker refuses still
         # leaves the position under management (TP1/TP2/EOD in _manage_trades)
         # and visible to _ensure_open_trades_protected()'s every-loop repair.
-        armed = self._attach_sl_verified(pair, position_id, sl0, tag="xjn")
+        armed = self._attach_sl_verified(pair, position_id, sl0, tag="xjn",
+                                         tp=tp2, tp_tol=0.10 * stop_dist)
         self.log.info(
             f"✅ FILLED {direction.upper()} {pair} | entry={entry:.4f} "
             f"SL={sl0:.4f} TP1={tp1:.4f} TP2={tp2:.4f} | sl_verified={armed}")
@@ -3311,8 +3623,35 @@ class XJNBot:
                     if not t.get("tp1_closed"):
                         ok1, msg1 = self.client.close_position(t["position_id"], qty=quarter)
                         if not ok1:
-                            self.log.error(f"[{p}] TP1 quarter close failed: {msg1} "
-                                           f"— retrying next poll")
+                            # The 25% slice did not land (transient API error).
+                            # Do NOT walk away from the runner: price is already
+                            # at +1R, so move the stop to +1R NOW and keep
+                            # retrying the slice next poll — tp1_closed stays
+                            # False, so nothing is marked as banked. Worst case
+                            # the WHOLE position exits at +1R, which is exactly
+                            # what 25% banked at +1R plus 75% stopped at +1R
+                            # yields; the validated R profile is unchanged.
+                            self.log.error(
+                                f"[{p}] TP1 quarter close failed: {msg1} — moving "
+                                f"the stop to +1R anyway and retrying the slice")
+                            ok_s, msg_s = self.client.modify_position(
+                                t["position_id"], sl=tp1, tp=None, symbol=p)
+                            if ok_s:
+                                t["sl"] = tp1
+                                self._save_state()
+                                self.log.warning(
+                                    f"[{p}] runner stop moved to +1R {tp1:.4f} "
+                                    f"WITHOUT the 25% slice (slice retried next "
+                                    f"poll; tp1_done still False)")
+                                self.tg.send(
+                                    f"⚠️ {p} TP1 slice failed — stop moved to "
+                                    f"+1R {tp1:.4f} anyway; slice still retried")
+                            else:
+                                self.log.error(
+                                    f"[{p}] TP1 slice AND the +1R stop move both "
+                                    f"failed ({msg_s}) — the ORIGINAL stop is "
+                                    f"still attached, so the loss stays capped; "
+                                    f"retrying next poll")
                             continue
                         t["tp1_closed"] = True
                         self.log.info(f"🔸 {p} TP1 — closed {quarter} of {qty} (25% banked)")

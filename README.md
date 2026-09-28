@@ -42,6 +42,37 @@ lock event on a $5,000 account) — see RESULTS.md §132 before raising risk aga
   CRITICAL + Telegram; every loop re-checks each tracked open trade and re-arms a
   position the broker shows without a stop (per pair/slot backoff, one alarm per
   6 h). A position is therefore never left unprotected without a loud alert.
+- Every position ALSO carries a broker-side **take-profit backstop** at its
+  final target (TP2 for X-J-N, the single 2R target for ORB): attached only
+  after the stop above is verified, then **re-read from the broker** to prove it
+  landed, and re-checked every loop. It does **not** change the validated exit
+  while the bot runs — the bot still banks TP1 (25% partial + SL→+1R) and closes
+  the runner itself. It matters when the bot is **not** running: a dead
+  container used to leave the runner riding all the way back to the stop, and
+  now the broker pays it at target. A missing target is a WARNING (the stop
+  still caps the loss), never an `UNPROTECTED` alarm, and the target write is
+  always SEPARATE from and AFTER the stop write — so a broker that dislikes a
+  take-profit can never reject the write that protects the position.
+- **Boot protection audit (READ-ONLY):** on startup, *before* anything is
+  adopted or repaired, the bot counts how many broker positions carry no stop
+  and no take-profit, names them, and reports if any of them were positions it
+  *thought* it was managing (log + Telegram). Added because a 10-day review of
+  CLOSED positions found `stopLoss = 0` on ~half of them — the §136 naked
+  position was **not** a one-off. The audit changes nothing itself;
+  reconciliation does the repairing.
+- **A failed TP1 slice cannot give back the 1R:** if the 25% partial close is
+  rejected, the runner's stop is moved to +1R anyway and the slice is retried on
+  the next poll (nothing is marked as banked). Worst case the whole position
+  exits at +1R — exactly what 25% banked at +1R plus 75% stopped at +1R yields,
+  so the validated R profile is unchanged.
+- 🔴 **Adapter `None` semantics (fixed 2026-09-28):** MT's `position/edit` is a
+  **full-state replace** — `slPrice` AND `tpPrice` are always sent, and `0`
+  means "no level of this kind". TradeLocker PATCHes instead and simply OMITS an
+  omitted key. The adapter used to map `tp=None` to `tpPrice: 0`, so **every stop
+  edit silently DELETED a broker take-profit** (verified live on demo: set a
+  take-profit, then edit with `tpPrice=0` → the target was gone). `None` now
+  means "keep the broker's current level" for **both** levels; an explicit `0`
+  still clears one.
 - Adapter: `mt_adapter.py` exposes the TradeLocker client surface over the
   Match-Trader API (`matchtrader_client.py`), so the bot body is byte-equivalent
   to the deployed TradeLocker original (`azmamax7/Mask31` @ e25fd6d)
@@ -50,8 +81,8 @@ lock event on a $5,000 account) — see RESULTS.md §132 before raising risk aga
   credentials — this repo must stay PRIVATE. They are also in git history
   (`e720d32`, `ec2fc29`), so deleting the file does not remove them: ROTATE if ever
   exposed.
-- Tests: `python3 test_mask31_mt.py` (309 checks) + `python3 test_mt_adapter.py`
-  (32) — 341 checks, all offline (`test_atr_gate.py` went with `atr_gate.py`)
+- Tests: `python3 test_mask31_mt.py` (335 checks) + `python3 test_mt_adapter.py`
+  (39) — 374 checks, all offline (`test_atr_gate.py` went with `atr_gate.py`)
 - Preflight: `python3 mt_preflight.py --no-trade` (READ-ONLY: auth/specs/candles/
   quotes). Without `--no-trade` it ALSO places a tiny 0.01-lot stop + a market
   probe — never point that at an account you are not happy to trade.

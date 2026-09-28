@@ -303,6 +303,13 @@ class MTAdapter:
         avg = _f(p.get("open_price"))
         if avg is None:
             avg = _f(p.get("openPrice") or p.get("avgPrice"))
+        # Same two-key tolerance the stop above already has. Without this the
+        # take-profit was readable only in its NORMALISED form (`take_profit`),
+        # so any raw MT row (`takeProfit`) silently read as None — which would
+        # make `modify_position` mistake a live target for "no target" and 0 it.
+        tp = _f(p.get("take_profit"))
+        if tp is None:
+            tp = _f(p.get("takeProfit"))
         return {
             "id": pid,
             "positionId": pid,
@@ -312,7 +319,7 @@ class MTAdapter:
             "avgPrice": avg or 0.0,
             "stopLoss": sl,
             "stopLossPrice": sl,
-            "takeProfit": _f(p.get("take_profit")),
+            "takeProfit": tp,
             "profit": _f(p.get("profit")) or 0.0,
             "open": True,
         }
@@ -510,6 +517,23 @@ class MTAdapter:
     def modify_position(self, position_id, sl: Optional[float] = None,
                         tp: Optional[float] = None,
                         symbol: str = "") -> Tuple[bool, str]:
+        """Change a position's stop and/or take-profit.
+
+        `None` means "leave this level as it is", which is the TradeLocker
+        contract this surface mirrors (TL PATCHes `/trade/positions/{id}` and
+        simply OMITS an omitted key, so the broker keeps the level).
+
+        Match-Trader has no such patch: `position/edit` is a FULL-STATE replace
+        that always carries BOTH `slPrice` and `tpPrice`, and `0` means "no
+        level of this kind". Sending 0 for an argument the caller left as None
+        therefore does not mean "unchanged" — it DELETES the level.
+
+        That was a real porting bug: every stop edit (fill-time attach, the
+        TP1 -> +1R move, the every-loop repair) would silently wipe a
+        broker-side take-profit. Verified live 2026-09-28 on demo: setting a
+        take-profit then editing with `tpPrice=0` left the position with no TP.
+        So translate `None` into whatever the broker currently holds.
+        """
         if sl is None and tp is None:
             return True, "noop"
         pos = self.find_position(position_id, symbol=symbol)
@@ -517,10 +541,11 @@ class MTAdapter:
             return False, "position-not-found"
         vol = _f(pos.get("qty")) or 0.0
         side = pos.get("side") or "buy"
+        sl_val = float(sl) if sl is not None else (_f(pos.get("stopLoss")) or 0.0)
+        tp_val = float(tp) if tp is not None else (_f(pos.get("takeProfit")) or 0.0)
         ok, info = self._mt.edit_position(
             str(position_id), self._broker_sym(symbol or pos.get("symbol") or ""),
-            side, vol, sl=float(sl) if sl is not None else 0.0,
-            tp=float(tp) if tp is not None else 0.0)
+            side, vol, sl=sl_val, tp=tp_val)
         return ok, info
 
     def close_position(self, position_id, qty: float = 0) -> Tuple[bool, str]:

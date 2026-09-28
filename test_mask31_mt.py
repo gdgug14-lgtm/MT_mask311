@@ -195,14 +195,20 @@ class FakeClient:
     def modify_position(self, position_id, sl=None, tp=None, symbol=""):
         self.modified.append((position_id, sl, tp))
         ok, msg = self._rec("modify_position", position_id, sl, tp, symbol)
-        # The real broker stores the stop ON the position row (MT `stopLoss`), so
-        # the verified attach can read it back; mirror that here. Only an
-        # ACCEPTED edit changes anything — a rejected one must stay invisible,
-        # otherwise the retry path could never be tested.
-        if ok and sl is not None:
+        # The real broker stores the stop AND the take-profit INLINE on the
+        # position row (MT `stopLoss`/`takeProfit` — verified live 2026-09-28;
+        # there is no separate protective child order), so the verified attach
+        # can read both back; mirror that here. `None` means "leave that level
+        # alone", which is what the MT adapter now implements. Only an ACCEPTED
+        # edit changes anything — a rejected one must stay invisible, otherwise
+        # the retry path could never be tested.
+        if ok:
             for p in self.open_positions:
                 if str(p.get("id")) == str(position_id):
-                    p["stopLoss"] = sl
+                    if sl is not None:
+                        p["stopLoss"] = sl
+                    if tp is not None:
+                        p["takeProfit"] = tp
                     break
         return ok, msg
 
@@ -252,6 +258,7 @@ def _make_bot(tg=None, client=None):
     b._admitted_setups = []
     b._sl_repair_next_at = {}
     b._sl_alert_last = {}
+    b._tp_alert_last = {}
     b._error_count = 0
     b._last_heartbeat = None
     b._broker_reconciled = False
@@ -2346,7 +2353,10 @@ def test_verified_stop_attach():
             if self.attempts >= self.land_on:
                 for p in self.open_positions:
                     if str(p.get("id")) == str(position_id):
-                        p["stopLoss"] = sl
+                        if sl is not None:
+                            p["stopLoss"] = sl
+                        if tp is not None:
+                            p["takeProfit"] = tp
             return True, ""
 
     try:
@@ -2419,20 +2429,42 @@ def test_verified_stop_attach():
             "tp1_done": False, "tp1_closed": False, "full_qty": 0.07, "open": True}
         bn._ensure_open_trades_protected()
         check("loop net re-attaches a missing stop on a tracked trade",
-              len(cn.modified) == 1
+              len(cn.modified) == 2
+              and cn.modified[0][2] is None      # stop write first, no target
               and abs(float(cn.open_positions[0]["stopLoss"]) - 30501.7) < 1e-9,
               f"mod={cn.modified} pos={cn.open_positions}")
+        check("...and lands the TP backstop in the same repair pass",
+              abs(float(cn.open_positions[0].get("takeProfit") or 0) - 30101.7) < 1e-9,
+              f"mod={cn.modified} pos={cn.open_positions}")
 
-        # (g) ...and leaves an already-protected trade alone
+        # (g) ...and leaves a FULLY protected trade alone (stop AND target)
         cm = FakeClient()
         bm = _make_bot(client=cm)
         protected = naked()
         protected["stopLoss"] = 30501.7
+        protected["takeProfit"] = 30101.7
         cm.open_positions = [protected]
         bm.trades["NDX100"] = dict(bn.trades["NDX100"])
         bm._ensure_open_trades_protected()
-        check("loop net does NOT touch an already-protected position",
+        check("loop net does NOT touch a fully protected position (stop + TP)",
               cm.modified == [], str(cm.modified))
+
+        # (g2) stop is fine but the TP backstop is missing -> re-attached
+        ct = FakeClient()
+        bt = _make_bot(client=ct)
+        tpless = naked()
+        tpless["stopLoss"] = 30501.7          # protected, but no target
+        ct.open_positions = [tpless]
+        bt.trades["NDX100"] = dict(bn.trades["NDX100"])
+        bt._ensure_open_trades_protected()
+        check("loop net re-attaches a missing TP backstop",
+              len(ct.modified) == 1
+              and abs(float(ct.modified[0][1]) - 30501.7) < 1e-9   # live stop re-passed
+              and abs(float(ct.modified[0][2]) - 30101.7) < 1e-9,
+              str(ct.modified))
+        check("the re-attached TP landed on the broker row",
+              abs(float(ct.open_positions[0].get("takeProfit") or 0) - 30101.7) < 1e-9,
+              str(ct.open_positions[0]))
 
         # (h) the net is throttled while a repair keeps failing
         cr = DeadClient()
@@ -2455,9 +2487,12 @@ def test_verified_stop_attach():
             "open": True}
         bo._ensure_open_trades_protected()
         check("ORB trades are protected by the net too",
-              len(co.modified) == 1
+              len(co.modified) == 2
               and abs(float(co.open_positions[0]["stopLoss"]) - 101.0) < 1e-9,
               str(co.modified))
+        check("ORB runner reaches the same TP-backstop repair (single `tp`, no TP2)",
+              abs(float(co.open_positions[0].get("takeProfit") or 0) - 98.0) < 1e-9,
+              str(co.open_positions[0]))
 
         # (j) end-to-end: a fill on a broker position with NO stop gets one
         ce = FakeClient()
@@ -2479,6 +2514,9 @@ def test_verified_stop_attach():
         check("the broker stop equals the stored stop",
               abs(float(row["stopLoss"]) - te["sl"]) < 1e-9,
               f"row={row.get('stopLoss')} stored={te.get('sl')}")
+        check("the fill also lands the TP2 backstop ON THE BROKER",
+              abs(float(row.get("takeProfit") or 0) - float(te.get("tp2"))) < 1e-9,
+              f"row TP={row.get('takeProfit')} tp2={te.get('tp2')}")
 
         # (k) a failed fill-time attach still leaves the trade MANAGED
         ck = DeadClient()
@@ -2502,8 +2540,165 @@ def test_verified_stop_attach():
         check("the main loop runs the protection net every pass",
               "_ensure_open_trades_protected()" in inspect.getsource(bot.XJNBot.run),
               "")
+
+        # (m) the take-profit BACKSTOP: attached, verified, and FAIL-SOFT
+        ctp = FakeClient()
+        btp = _make_bot(client=ctp)
+        ctp.open_positions = [naked()]
+        got = btp._attach_sl_verified("NDX100", "PX", 30501.7, tag="xjn",
+                                      tp=30101.7, tp_tol=10.0)
+        check("stop + TP backstop verified in one attach", got is True)
+        check("the broker row carries the take-profit backstop",
+              abs(float(ctp.open_positions[0].get("takeProfit") or 0) - 30101.7) < 1e-9,
+              str(ctp.open_positions[0]))
+        check("the stop write carries NO target; the target gets its own write",
+              len(ctp.modified) == 2
+              and ctp.modified[0][2] is None
+              and abs(float(ctp.modified[1][2]) - 30101.7) < 1e-9,
+              str(ctp.modified))
+
+        # a broker that accepts the edit but never holds a target
+        class NoTPClient(FakeClient):
+            def modify_position(self, position_id, sl=None, tp=None, symbol=""):
+                self.modified.append((position_id, sl, tp))
+                self.calls.append(("modify_position", position_id, sl, tp, symbol))
+                if sl is not None:
+                    for p in self.open_positions:
+                        if str(p.get("id")) == str(position_id):
+                            p["stopLoss"] = sl
+                return True, ""
+
+        cnt = NoTPClient()
+        bnt = _make_bot(client=cnt)
+        cnt.open_positions = [naked()]
+        res = bnt._attach_sl_verified("NDX100", "PX", 30501.7, tag="xjn",
+                                      tp=30101.7, tp_tol=10.0)
+        check("an unverifiable target does NOT fail the stop attach",
+              res is True, str(res))
+        check("the stop still landed despite the missing target",
+              abs(float(cnt.open_positions[0]["stopLoss"]) - 30501.7) < 1e-9,
+              str(cnt.open_positions[0]))
+        check("a failed target is a WARNING, not an UNPROTECTED alarm",
+              any("take-profit backstop NOT verified" in s for s in _tg_msgs(bnt))
+              and not any("UNPROTECTED" in s for s in _tg_msgs(bnt)),
+              str(_tg_msgs(bnt)))
+        check("the target write is bounded by MAX_SL_ATTACH_ATTEMPTS",
+              len(cnt.modified) == 1 + bnt.MAX_SL_ATTACH_ATTEMPTS,
+              str(len(cnt.modified)))
+
+        # a target is NEVER attempted while the stop is unverified
+        cns = DeadClient()
+        bns = _make_bot(client=cns)
+        cns.open_positions = [naked()]
+        bns._attach_sl_verified("NDX100", "PX", 30550.0, tag="xjn", tp=30101.7)
+        check("no take-profit is attempted while the stop is unverified",
+              cns.modified and all(m[2] is None for m in cns.modified),
+              str(cns.modified))
+
+        # an existing target is never needlessly rewritten
+        cex = FakeClient()
+        bex = _make_bot(client=cex)
+        keep = naked()
+        keep["stopLoss"] = 30501.7
+        keep["takeProfit"] = 30101.7
+        cex.open_positions = [keep]
+        bex._attach_sl_verified("NDX100", "PX", 30501.7, tag="xjn",
+                                tp=30101.7, tp_tol=10.0)
+        check("an already-correct target is left untouched",
+              len(cex.modified) == 1 and cex.modified[0][2] is None,
+              str(cex.modified))
     finally:
         bot.XJNBot.SL_ATTACH_RETRY_SEC = real_retry
+
+
+def test_boot_protection_audit():
+    """§138.4: ~half of recent closes had no broker stop, so the boot audit must
+    REPORT the true starting state — read-only, before reconciliation repairs it."""
+    print("\nboot protection audit (naked-position census, read-only):")
+    c = FakeClient()
+    b = _make_bot(client=c)
+    c.open_positions = [{"id": "PX", "qty": "0.07", "symbol": "XAUUSD",
+                         "side": "buy", "avgPrice": "101.0"}]
+    b.trades["XAUUSD"] = {"direction": "long", "open": True, "position_id": "PX",
+                          "entry": 101.0, "stop_dist": 2.0, "sl": 99.0, "tp2": 107.0}
+    b._audit_broker_protection(c.open_positions, [])
+    msgs = _tg_msgs(b)
+    check("audit reports the position that has no broker stop",
+          any("Protection audit" in s and "NO broker stop" in s for s in msgs), str(msgs))
+    check("audit names the symbol and position id",
+          any("XAUUSD#PX" in s for s in msgs), str(msgs))
+    check("audit flags it as a position the bot THOUGHT it managed",
+          any("thought it was managing" in s for s in msgs), str(msgs))
+    check("the audit itself changes nothing on the broker",
+          c.modified == [] and c.closed == [] and getattr(c, "placed", []) == [],
+          f"mod={c.modified} closed={c.closed}")
+
+    c2 = FakeClient()
+    b2 = _make_bot(client=c2)
+    c2.open_positions = [{"id": "PY", "qty": "0.07", "symbol": "XAUUSD",
+                          "side": "buy", "avgPrice": "101.0",
+                          "stopLoss": "99.0", "takeProfit": "107.0"}]
+    b2._audit_broker_protection(c2.open_positions, [])
+    check("audit stays silent when every position is fully protected",
+          _tg_msgs(b2) == [], str(_tg_msgs(b2)))
+
+    c3 = FakeClient()
+    b3 = _make_bot(client=c3)
+    b3._audit_broker_protection([], [])
+    check("audit stays silent with no open positions",
+          _tg_msgs(b3) == [], str(_tg_msgs(b3)))
+
+
+def test_tp1_slice_failure_safety():
+    """If the 25% TP1 slice fails, the runner must STILL move to +1R.
+
+    Price is already at +1R, so leaving the stop at the original level gives the
+    1R back. The slice stays un-banked (tp1_closed False) so it is retried, and
+    the validated R profile is unchanged: worst case the whole position exits at
+    +1R, which is what 25% banked at +1R plus 75% stopped at +1R yields.
+    """
+    print("\nTP1 slice failure still moves the stop to +1R:")
+
+    class NoPartialClient(FakeClient):
+        """Edits fine, every PARTIAL close rejected."""
+
+        def close_position(self, position_id, qty=0):
+            self.closed.append((position_id, qty if qty else None))
+            self.calls.append(("close_position", position_id, qty))
+            if qty:
+                return False, "partial rejected"
+            return True, ""
+
+    entry, sd = 100.0, 2.0
+    tp1 = entry + sd
+    c = NoPartialClient()
+    c.open_positions = [{"id": "P1", "qty": "0.20", "symbol": "XAUUSD",
+                         "side": "buy", "avgPrice": str(entry)}]
+    c.quotes["XAUUSD"] = (tp1 - 0.01, tp1 + 0.01)
+    b = _make_bot(client=c)
+    b.trades["XAUUSD"] = {"direction": "long", "entry": entry, "position_id": "P1",
+                          "stop_dist": sd, "sl": entry - sd, "tp1": tp1,
+                          "tp2": entry + 3 * sd, "tp1_done": False,
+                          "tp1_closed": False, "full_qty": 0.20, "open": True}
+    b._manage_trades(5000.0)
+    t = b.trades["XAUUSD"]
+    check("only the 25% slice was attempted (no full close)",
+          c.closed == [("P1", 0.05)], str(c.closed))
+    check("the failed slice is NOT marked as banked (it is retried)",
+          t.get("tp1_closed") is False and t.get("tp1_done") is False, str(t))
+    check("the stop moved to +1R DESPITE the slice failure",
+          abs(float(t.get("sl")) - tp1) < 1e-9, str(t))
+    check("that +1R stop move reached the BROKER",
+          any(abs(sl_ - tp1) < 1e-9 for _, sl_, _ in c.modified), str(c.modified))
+    check("the trade is still open and managed", t.get("open") is True, str(t))
+
+    # the broker recovers -> the next poll banks the slice and completes TP1
+    c.close_position = lambda position_id, qty=0: FakeClient.close_position(
+        c, position_id, qty)
+    c.quotes["XAUUSD"] = (tp1 + 0.01, tp1 + 0.02)
+    b._manage_trades(5000.0)
+    check("once the slice lands, TP1 completes normally",
+          t.get("tp1_closed") is True and t.get("tp1_done") is True, str(t))
 
 
 def run_all():
@@ -2518,6 +2713,8 @@ def run_all():
     test_guard_locks()
     test_verified_flatten()
     test_verified_stop_attach()
+    test_boot_protection_audit()
+    test_tp1_slice_failure_safety()
     test_account_identity_safety()
     test_auth_edge_resilience()
     test_multi_account_slot_configuration()
