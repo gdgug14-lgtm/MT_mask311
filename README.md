@@ -42,6 +42,14 @@ lock event on a $5,000 account) — see RESULTS.md §132 before raising risk aga
   CRITICAL + Telegram; every loop re-checks each tracked open trade and re-arms a
   position the broker shows without a stop (per pair/slot backoff, one alarm per
   6 h). A position is therefore never left unprotected without a loud alert.
+- **Stale position ids (fixed 2026-09-28):** when a stored id no longer matches
+  any broker row, the row is re-found **by symbol** — but the protective LEVEL
+  was still being read back under the stale id, so it read as *missing* and the
+  net raised a false `POSITION IS UNPROTECTED` CRITICAL every loop for a position
+  that was correctly stopped. The level read is now keyed on the **row's own
+  id**. Found by a live end-to-end test against the real demo account (the rest
+  of the protection machinery passed live: verified attach, TP backstop, and the
+  loop net genuinely re-arming a stop and a target the broker had dropped).
 - Every position ALSO carries a broker-side **take-profit backstop** at its
   final target (TP2 for X-J-N, the single 2R target for ORB): attached only
   after the stop above is verified, then **re-read from the broker** to prove it
@@ -104,8 +112,8 @@ lock event on a $5,000 account) — see RESULTS.md §132 before raising risk aga
   credentials — this repo must stay PRIVATE. They are also in git history
   (`e720d32`, `ec2fc29`), so deleting the file does not remove them: ROTATE if ever
   exposed.
-- Tests: `python3 test_mask31_mt.py` (335 checks) + `python3 test_mt_adapter.py`
-  (46) — 381 checks, all offline (`test_atr_gate.py` went with `atr_gate.py`)
+- Tests: `python3 test_mask31_mt.py` (339 checks) + `python3 test_mt_adapter.py`
+  (46) — 385 checks, all offline (`test_atr_gate.py` went with `atr_gate.py`)
 - ⚠️ **The offline suites could not have caught the alias/margin bugs**: they stub
   the *adapter*, so they never exercised the real `MatchTraderClient` symbol
   resolution. Anything that depends on a broker SYMBOL resolution needs a live

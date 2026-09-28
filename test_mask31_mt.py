@@ -2541,6 +2541,30 @@ def test_verified_stop_attach():
               "_ensure_open_trades_protected()" in inspect.getsource(bot.XJNBot.run),
               "")
 
+        # (l2) a STALE position id must still read the REAL stop. When the stored
+        # id no longer matches a row, _broker_position_row falls back to matching
+        # by SYMBOL — but keying the LEVEL read on the stale id then found no row
+        # and reported "none" for a position that HAD a verified stop, i.e. a
+        # permanent false UNPROTECTED alarm. Found LIVE 2026-09-28.
+        cs = FakeClient()
+        bs = _make_bot(client=cs)
+        stale = naked()                       # row id "PX", already stopped
+        stale["stopLoss"] = 30501.7
+        cs.open_positions = [stale]
+        st_state, st_px = bs._broker_stop_state("STALE-ID", symbol="NDX100")
+        check("a stale position id still reads the REAL stop (matched by symbol)",
+              st_state == "stop" and abs(st_px - 30501.7) < 1e-9,
+              f"state={st_state} px={st_px}")
+        st4 = bs._broker_protection_state("STALE-ID", symbol="NDX100")
+        check("...and the combined reader agrees",
+              st4[0] == "stop" and abs(st4[1] - 30501.7) < 1e-9, str(st4))
+        gone_state, _ = bs._broker_stop_state("STALE-ID", symbol="ZZZ999")
+        check("a stale id with NO position on that symbol is still 'gone'",
+              gone_state == "gone", str(gone_state))
+        bs._attach_sl_verified("NDX100", "STALE-ID", 30501.7, tag="xjn")
+        check("a stale id raises NO false UNPROTECTED alarm",
+              not any("UNPROTECTED" in s for s in _tg_msgs(bs)), str(_tg_msgs(bs)))
+
         # (m) the take-profit BACKSTOP: attached, verified, and FAIL-SOFT
         ctp = FakeClient()
         btp = _make_bot(client=ctp)

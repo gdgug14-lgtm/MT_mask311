@@ -1832,7 +1832,12 @@ class XJNBot:
         state, row = self._broker_position_row(position_id, symbol=symbol)
         if state != "ok":
             return state, None
-        pid = str(position_id or "") or str(self._row_value(row, "id", "positionId") or "")
+        # Key the level read on the ROW's own id, not the caller's. When the
+        # caller's id is stale and the row was matched by SYMBOL, keying on the
+        # stale id finds no row inside _protective_level_price and reports
+        # "none" even though a verified stop is sitting on the position — a
+        # permanent false UNPROTECTED alarm (found live 2026-09-28).
+        pid = str(self._row_value(row, "id", "positionId") or "") or str(position_id or "")
         px = self._protective_level_price(pid, positions=[row], kind=kind)
         return (ok_name, px) if px else ("none", None)
 
@@ -1868,7 +1873,12 @@ class XJNBot:
         state, row = self._broker_position_row(position_id, symbol=symbol)
         if state != "ok":
             return state, None, state, None
-        pid = str(position_id or "") or str(self._row_value(row, "id", "positionId") or "")
+        # Key the level read on the ROW's own id, not the caller's. When the
+        # caller's id is stale and the row was matched by SYMBOL, keying on the
+        # stale id finds no row inside _protective_level_price and reports
+        # "none" even though a verified stop is sitting on the position — a
+        # permanent false UNPROTECTED alarm (found live 2026-09-28).
+        pid = str(self._row_value(row, "id", "positionId") or "") or str(position_id or "")
         sl = self._protective_level_price(pid, positions=[row], kind="sl")
         tp = self._protective_level_price(pid, positions=[row], kind="tp")
         sl_state, sl_px = ("stop", sl) if sl else ("none", None)
