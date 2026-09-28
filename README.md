@@ -65,6 +65,29 @@ lock event on a $5,000 account) — see RESULTS.md §132 before raising risk aga
   the next poll (nothing is marked as banked). Worst case the whole position
   exits at +1R — exactly what 25% banked at +1R plus 75% stopped at +1R yields,
   so the validated R profile is unchanged.
+- 🔴 **`get_quote` must RESOLVE the symbol (fixed 2026-09-28):**
+  `MatchTraderClient.find_instrument` consults the CLIENT's alias table, which is
+  **empty (`{}`)**, so forwarding the strategy symbol gets nothing back —
+  `get_quote("NAS100")` returned `None` while `get_quote("NDX100")` worked.
+  `_resolve`/`_broker_sym` translated everywhere else in the adapter; this one
+  method did not. The cost was **a whole leg losing its exit management**:
+  `_manage_trades` does `bid, ask = get_quote(p)` and `continue`s on `None`, so a
+  NAS100 position received **no TP1 partial close, no stop move to +1R and no EOD
+  flatten** — left entirely to its broker stop/target, and carried overnight.
+  It also meant `measure_margin_per_lot('NAS100')` returned `None`, so that pair
+  ran with **no margin guard at all**.
+- 🔴 **Margin must use EFFECTIVE leverage (fixed 2026-09-28):**
+  Match-Trader's per-instrument `leverage` is **relative to the account** (metals
+  `0.3` on a 1:100 account = 30:1 effective). `measure_margin_per_lot` divided the
+  notional by that raw `0.3`, making gold's margin **exactly 100x too large** — so
+  the 75% margin guard rejected XAUUSD **every day** and the three-pair book
+  silently ran as two. Live 2026-09-28, gold $4151.84: derived **$1,383,947/lot**
+  vs the correct **$13,839/lot**. It now delegates to
+  `mt_common.margin_per_volume_for`, the single measured/cross-checked helper
+  (which reproduces the historically measured **$999.99/lot** for USDJPY exactly).
+  `MATCHTRADER_ACCOUNT_LEVERAGE` overrides the 1:100 base.
+  ⚠️ Residual: the guard is **per position, not aggregate** — with correct margins,
+  three concurrent legs can exceed the 75% budget even though each passes alone.
 - 🔴 **Adapter `None` semantics (fixed 2026-09-28):** MT's `position/edit` is a
   **full-state replace** — `slPrice` AND `tpPrice` are always sent, and `0`
   means "no level of this kind". TradeLocker PATCHes instead and simply OMITS an
@@ -82,7 +105,11 @@ lock event on a $5,000 account) — see RESULTS.md §132 before raising risk aga
   (`e720d32`, `ec2fc29`), so deleting the file does not remove them: ROTATE if ever
   exposed.
 - Tests: `python3 test_mask31_mt.py` (335 checks) + `python3 test_mt_adapter.py`
-  (39) — 374 checks, all offline (`test_atr_gate.py` went with `atr_gate.py`)
+  (46) — 381 checks, all offline (`test_atr_gate.py` went with `atr_gate.py`)
+- ⚠️ **The offline suites could not have caught the alias/margin bugs**: they stub
+  the *adapter*, so they never exercised the real `MatchTraderClient` symbol
+  resolution. Anything that depends on a broker SYMBOL resolution needs a live
+  check or an adapter-level test with a strict stub.
 - Preflight: `python3 mt_preflight.py --no-trade` (READ-ONLY: auth/specs/candles/
   quotes). Without `--no-trade` it ALSO places a tiny 0.01-lot stop + a market
   probe — never point that at an account you are not happy to trade.

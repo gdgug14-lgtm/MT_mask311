@@ -22,6 +22,7 @@ Row normalization (TL shapes the bot relies on):
 from __future__ import annotations
 
 import math
+import os
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
@@ -29,6 +30,14 @@ from typing import Any, Dict, List, Optional, Tuple
 import pandas as pd
 
 from matchtrader_client import MatchTraderClient, as_float
+import mt_common as _mc
+
+# FundingPips' ACCOUNT leverage. Match-Trader carries a per-instrument `leverage`
+# that is RELATIVE to this (offer.leverage), so the money leverage is
+# `ACCOUNT_LEVERAGE x instrument.leverage` — see `mt_common.effective_leverage_for`,
+# which is the measured + cross-checked source of that rule. Overridable because
+# it is a broker-account property, not a code constant.
+ACCOUNT_LEVERAGE = float(os.environ.get("MATCHTRADER_ACCOUNT_LEVERAGE", "100"))
 
 # TL bot module-level tables these defaults mirror (the bot overwrites them
 # from get_instrument_spec at startup, like it does on TradeLocker).
@@ -268,12 +277,32 @@ class MTAdapter:
             "leverage": _f(inst.get("leverage")) or 1.0,
             "pipValuePerLot": pip_value,
             "multiplier": mult,
+            # `mt_common` reads `contract_size` / `multiplier_currency` (the
+            # client's spec shape). Publish them here too so BOTH spec shapes
+            # describe the same instrument — without `contract_size` a FOREX
+            # notional falls back to the legacy hard-coded pip table.
+            "contract_size": contract,
+            "multiplier_currency": str(inst.get("multiplierCurrency") or "USD").upper(),
             "quote_currency": qccy,
         }
 
     def get_quote(self, symbol) -> Optional[Tuple[float, float]]:
+        """Bid/ask, with the strategy symbol resolved FIRST.
+
+        `MatchTraderClient.find_instrument` consults the CLIENT's alias table,
+        which is EMPTY (`{}`), so forwarding the strategy symbol returns nothing:
+        `get_quote("NAS100")` -> None while `get_quote("NDX100")` works.
+        `_resolve` / `_broker_sym` already translate everywhere else in this
+        adapter; this one method did not.
+
+        The cost was not cosmetic. `_manage_trades` / `_manage_orb_trades` do
+        `bid, ask = get_quote(p)` and `continue` when it is None, so a NAS100
+        position received NO TP1 partial close, NO stop move to +1R and NO EOD
+        flatten; and `measure_margin_per_lot` silently returned None, leaving
+        that pair with no margin guard at all. Verified live 2026-09-28.
+        """
         try:
-            return self._mt.get_quote(symbol)
+            return self._mt.get_quote(self._broker_sym(symbol))
         except Exception:
             return None
 
@@ -582,11 +611,23 @@ class MTAdapter:
                 self._log("warning", f"close_all {pid}: {e}")
 
     def measure_margin_per_lot(self, symbol, max_lots: float = 0.01) -> Optional[float]:
-        """Derive margin-per-lot WITHOUT opening anything: account leverage ×
-        instrument leverage gives the effective ratio, and notional per lot at
-        the current price × leverage = required margin. Read-only, unlike the
-        TL probe (the MT API exposes leverage + live quotes, so no probe is
-        needed — and a market probe on MT risks an uncontrolled fill)."""
+        """Margin required for 1.00 lot, derived WITHOUT opening anything.
+
+        Delegates to `mt_common.margin_per_volume_for` — the ONE measured and
+        cross-checked implementation. Effective leverage is
+        `ACCOUNT_LEVERAGE x the instrument's RELATIVE leverage field` (FundingPips
+        runs a 1:100 base, so FX 1.0 -> 100, metals 0.3 -> 30, indices 0.2 -> 20),
+        and the notional comes from the instrument's own multiplier/contractSize.
+
+        This method used to divide the notional by the RAW instrument `leverage`
+        — 0.3 for gold — which is not a leverage ratio at all, it is relative to
+        the account. That made gold's margin exactly 100x too large, so the 75%
+        margin guard rejected XAUUSD on every single day and the three-pair book
+        silently ran as two pairs. Live 2026-09-28, gold $4151.84:
+        **derived $1,383,947/lot vs the correct $13,839/lot**.
+
+        (The historical $999.99/lot for USDJPY is reproduced exactly.)
+        """
         inst = self._resolve(symbol)
         if not inst:
             return None
@@ -594,17 +635,18 @@ class MTAdapter:
         q = self.get_quote(symbol)
         if not spec or not q or not q[0]:
             return None
-        base = self._norm(symbol)
-        leverage = _f(inst.get("leverage")) or 1.0
-        contract = _f(inst.get("contractSize")) or 1.0
-        mult = _f(inst.get("multiplier")) or 0.0
-        unit_value = mult if mult > 0 else contract
         price = (q[0] + q[1]) / 2.0
-        if base == "USDJPY" or str(inst.get("quoteCurrency") or "").upper() == "JPY":
-            notional_usd = unit_value / price          # JPY notional → USD
-        else:
-            notional_usd = unit_value * price if mult == 0 else unit_value * price
-        margin = notional_usd / max(leverage, 1e-9)
+        # Live USDJPY rate for any JPY-denominated notional.
+        rate = None
+        try:
+            rq = self.get_quote("USDJPY")
+            if rq and rq[0] and rq[1]:
+                rate = (rq[0] + rq[1]) / 2.0
+        except Exception:
+            rate = None
+        margin = _mc.margin_per_volume_for(symbol, spec, price, rate, ACCOUNT_LEVERAGE)
+        eff = _mc.effective_leverage_for(spec, ACCOUNT_LEVERAGE)
+        worst = abs(price) * _mc.value_per_price_unit_for(symbol, spec, rate)
         self._log("info", f"[{symbol}] margin/lot derived: ${margin:.2f} "
-                          f"(notional ${notional_usd:.0f} / lev {leverage:.1f})")
+                          f"(notional ${worst:,.0f} / effective lev {eff:g})")
         return margin

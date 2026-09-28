@@ -240,6 +240,90 @@ def test_modify_preserves_untouched_level():
     check("both None -> noop, no broker call", ok and msg == "noop", msg)
 
 
+def test_quote_resolves_alias():
+    """`NAS100` must reach the broker as `NDX100`.
+
+    `MatchTraderClient.find_instrument` consults the CLIENT's alias table, which
+    is EMPTY (`{}`), so forwarding the strategy symbol returns nothing. The
+    adapter translated everywhere else (`_resolve`/`_broker_sym`) but not in
+    `get_quote`, and the cost was a whole leg losing its exit management:
+    `_manage_trades` does `get_quote(p)` and `continue`s on None, so a NAS100
+    position got no TP1 partial, no stop move to +1R and no EOD flatten — plus
+    no margin measurement. Verified live 2026-09-28.
+    """
+    print("adapter: get_quote resolves the TL symbol to the broker symbol:")
+    a = mk()
+    a._by_name = {"NAS100": {"symbol": "NDX100", "alias": "NDX100"},
+                  "XAUUSD": {"symbol": "XAUUSD", "alias": "XAUUSD"}}
+
+    class StrictMT(StubMT):
+        """Answers ONLY for the broker symbol, exactly like the real client."""
+
+        def __init__(self):
+            super().__init__()
+            self.asked = []
+
+        def get_quote(self, symbol):
+            self.asked.append(symbol)
+            if symbol == "NDX100":
+                return (21500.0, 21501.0)
+            if symbol == "XAUUSD":
+                return (2412.0, 2412.6)
+            return None
+
+    a._mt = StrictMT()
+    check("get_quote(NAS100) returns a quote via NDX100",
+          a.get_quote("NAS100") == (21500.0, 21501.0), str(a.get_quote("NAS100")))
+    check("the broker was asked for NDX100, never NAS100",
+          "NDX100" in a._mt.asked and "NAS100" not in a._mt.asked,
+          str(a._mt.asked))
+    check("a native broker symbol still works",
+          a.get_quote("XAUUSD") == (2412.0, 2412.6))
+    check("an unresolvable symbol degrades to the raw name (no crash)",
+          a.get_quote("NOSUCH") is None)
+
+
+def test_margin_uses_effective_leverage():
+    """margin/lot = notional / (ACCOUNT leverage x INSTRUMENT leverage).
+
+    The per-instrument `leverage` field is RELATIVE to the account (metals 0.3
+    on a 1:100 account = 30:1 effective). Dividing the notional by the raw 0.3
+    made gold's margin exactly 100x too large, so the 75% margin guard rejected
+    XAUUSD on every day and the three-pair book silently ran as two pairs.
+    Live 2026-09-28, gold $4151.84: derived $1,383,947/lot vs $13,839 correct.
+    """
+    print("adapter: margin-per-lot uses EFFECTIVE (account x instrument) leverage:")
+    a = mk()
+
+    class SpecMT(StubMT):
+        def get_quote(self, symbol):
+            if symbol == "USDJPY":
+                return (156.55, 156.60)
+            return (4000.0, 4000.0)          # gold mid = 4000
+
+    a._mt = SpecMT()
+    a._by_name = {
+        "XAUUSD": {"symbol": "XAUUSD", "multiplier": 100, "contractSize": 1,
+                   "leverage": 0.3, "multiplierCurrency": "USD",
+                   "quoteCurrency": "USD", "volumeStep": 0.01,
+                   "volumeMin": 0.01, "volumeMax": 1000000},
+        "USDJPY": {"symbol": "USDJPY", "multiplier": 0, "contractSize": 100000,
+                   "leverage": 1.0, "multiplierCurrency": "",
+                   "quoteCurrency": "JPY", "volumeStep": 0.01,
+                   "volumeMin": 0.01, "volumeMax": 1000000},
+    }
+    gold = a.measure_margin_per_lot("XAUUSD")
+    # notional = 100 (multiplier) x 4000 = 400,000 ; effective leverage 100 x 0.3 = 30
+    check("gold margin = notional / (account x instrument leverage)",
+          gold is not None and abs(gold - 400000.0 / 30.0) < 1.0, str(gold))
+    check("gold margin is NOT the raw-leverage (100x too large) answer",
+          gold is not None and gold < 100000.0, str(gold))
+    jpy = a.measure_margin_per_lot("USDJPY")
+    # 1 lot USDJPY = 100,000 USD notional ; effective leverage 100 x 1.0 = 100
+    check("USDJPY margin ≈ $1,000/lot — the historically MEASURED value",
+          jpy is not None and abs(jpy - 1000.0) < 5.0, str(jpy))
+
+
 def test_close_all():
     print("adapter: close_all_positions (MT has no endpoint — per-position):")
     a = mk()
@@ -281,6 +365,8 @@ def main():
     test_fill_detection_history()
     test_modify_close()
     test_modify_preserves_untouched_level()
+    test_quote_resolves_alias()
+    test_margin_uses_effective_leverage()
     test_close_all()
     test_count_cap_support()
     test_fail_closed()
