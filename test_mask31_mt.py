@@ -1184,6 +1184,33 @@ def test_reconcile():
           ok4 and b4.pending_orders["USDJPY"]["long"] == "E2",
           f"pending={b4.pending_orders.get('USDJPY')}")
 
+    # BOOT TEST — a NAKED broker position must be PROTECTED by the start-up path
+    # itself. This is the §136 scenario arriving at boot: the census above only
+    # REPORTS it, the adoption below is what repairs it. Live 2026-09-28 this is
+    # also how the one NDX100 position that DID carry a stop acquired it — it was
+    # still open across a restart, so adoption attached the stop the fill path
+    # had never managed to attach.
+    c10 = FakeClient()
+    b10 = _make_bot(client=c10)
+    b10.levels["XAUUSD"] = b.levels["XAUUSD"]
+    c10.open_positions = [{"id": "PNAKED", "qty": "0.20", "symbol": "XAUUSD",
+                           "side": "buy", "avgPrice": "100.0",
+                           "stopLoss": 0, "takeProfit": 0}]
+    c10.open_orders = []
+    ok10 = b10._reconcile_broker_state()
+    row10 = next((p for p in c10.open_positions if p.get("id") == "PNAKED"), {})
+    check("a NAKED position is adopted on restart",
+          ok10 and (b10.trades.get("XAUUSD") or {}).get("open") is True,
+          f"ok={ok10} trades={b10.trades.get('XAUUSD')}")
+    check("...and the BOOT PATH attaches a stop to it",
+          float(row10.get("stopLoss") or 0) > 0, str(row10))
+    check("...which is the strategy stop",
+          abs(float(row10.get("stopLoss") or 0)
+              - float((b10.trades.get("XAUUSD") or {}).get("sl") or 0)) < 1e-9,
+          str(row10))
+    check("...and it says so in the adoption Telegram",
+          any("adopted" in s for s in _tg_msgs(b10)), str(_tg_msgs(b10)))
+
     # Runner-stage adoption: broker SL already at TP1 -> tp1_closed=True so a
     # restart never re-closes 25%.
     c2 = FakeClient()
@@ -2540,6 +2567,37 @@ def test_verified_stop_attach():
         check("the main loop runs the protection net every pass",
               "_ensure_open_trades_protected()" in inspect.getsource(bot.XJNBot.run),
               "")
+
+        # (n) a fill with NO prior-day levels must never arm SILENTLY. This was
+        # a silent naked-position path: _arm_position returned immediately, with
+        # no log, no alert and no stop, leaving an untracked position open.
+        cnl = FakeClient()
+        bnl = _make_bot(client=cnl)
+        cnl.open_positions = [{"id": "PN", "qty": "0.07", "symbol": "XAUUSD",
+                               "side": "buy", "avgPrice": "101.0"}]
+        bnl.levels["XAUUSD"] = None          # no prior-day levels at all
+        bnl._arm_position("XAUUSD", "long", 101.0, "PN", 5000.0)
+        check("a fill with NO levels is LOUD, never silent",
+              any("NO STOP ATTACHED" in s or "UNPROTECTED" in s for s in _tg_msgs(bnl)),
+              str(_tg_msgs(bnl)))
+        check("...and it is not falsely recorded as a protected trade",
+              not (bnl.trades.get("XAUUSD") or {}).get("open"),
+              str(bnl.trades.get("XAUUSD")))
+
+        # (n2) ...but if the levels CAN be recovered, arm normally
+        cnl2 = FakeClient()
+        bnl2 = _make_bot(client=cnl2)
+        cnl2.open_positions = [{"id": "PN2", "qty": "0.07", "symbol": "XAUUSD",
+                                "side": "buy", "avgPrice": "101.0"}]
+        bnl2.levels["XAUUSD"] = None
+        bnl2._levels_for_recovery = lambda pair: {
+            "day": "2026-09-27", "high": 102.0, "low": 100.0,
+            "range": 2.0 / bot.STOP_FRAC, "n_bars": 288}
+        bnl2._arm_position("XAUUSD", "long", 101.0, "PN2", 5000.0)
+        row2 = cnl2.open_positions[0]
+        check("missing levels are RECOVERED and a real stop is armed",
+              (bnl2.trades.get("XAUUSD") or {}).get("open") is True
+              and float(row2.get("stopLoss") or 0) > 0, str(row2))
 
         # (l2) a STALE position id must still read the REAL stop. When the stored
         # id no longer matches a row, _broker_position_row falls back to matching

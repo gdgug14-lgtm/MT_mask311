@@ -413,23 +413,52 @@ class MTAdapter:
         fill_rows: List[Dict] = []
         filled_oids: set = set()
         open_pids = {str(p.get("id")) for p in positions}
-        open_syms = {(p.get("symbol"), p.get("side")) for p in positions}
+
+        def _matching_position(psym, pside):
+            """The open position a pending order became, matched ALIAS-AWARE.
+
+            A pending order stores the TL symbol the bot passed in ("NAS100")
+            while the position row carries the BROKER symbol ("NDX100"). The
+            guard here used a raw `(symbol, side)` tuple compare, so those never
+            matched, NO fill row was emitted, and the bot never learned the fill
+            had happened — so it never armed a stop, never tracked the trade,
+            and never ran TP1/TP2/EOD on it. Live 2026-09-28: exactly why 3 of 4
+            NDX100 closes carried `stopLoss = 0` and were held for 131-316
+            minutes, while USDJPY (an identity mapping) was 0 of 5. Ambiguity
+            for a symbol open in two slots is resolved by SIDE first.
+            """
+            if not psym:
+                return None
+            for p in positions:
+                if _norm_side(p.get("side")) != pside:
+                    continue
+                try:
+                    if self._row_matches_symbol(p, psym):
+                        return p
+                except Exception:
+                    continue
+            return None
+
         # 1) pending ids that became positions -> FILL rows (emitted first so
         #    _sync_fills_and_arm sees the fill; no stale Open duplicate remains)
         for oid, ctx in list(self._pending.items()):
             psym = ctx.get("symbol")
             pside = _norm_side(ctx.get("side"))
-            if (psym, pside) in open_syms or str(ctx.get("position_id") or "") in open_pids:
+            pos = None
+            known = str(ctx.get("position_id") or "")
+            if known and known in open_pids:
                 pos = next((p for p in positions
-                            if self._row_matches_symbol(p, psym or "")
-                            and p.get("side") == pside), None)
-                if pos:
+                            if str(p.get("id")) == known), None)
+            if pos is None:
+                pos = _matching_position(psym, pside)
+            if pos:
                     pos_avg = _f(pos.get("avgPrice"))
                     if pos_avg is None:
                         pos_avg = _f(pos.get("open_price")) or _f(pos.get("openPrice"))
                     pos_qty = _f(pos.get("qty"))
                     if pos_qty is None:
                         pos_qty = _f(pos.get("volume")) or _f(ctx.get("qty"))
+                    ctx["position_id"] = pos.get("id")   # remember: exact next time
                     filled_oids.add(oid)
                     fill_rows.append({
                         "id": oid, "orderId": oid,
@@ -568,12 +597,23 @@ class MTAdapter:
         pos = self.find_position(position_id, symbol=symbol)
         if pos is None:
             return False, "position-not-found"
+        # Send the id of the position we ACTUALLY LOCATED, never the caller's.
+        # `find_position` falls back to matching by SYMBOL, so a caller passing
+        # "" or a stale id still resolves a real position here — but the old
+        # code then sent the caller's EMPTY/STALE id anyway and the broker
+        # answered `HTTP 410: Position with id  not found for client: ...`, so
+        # the stop was silently never attached. Proven live 2026-09-28: EVERY
+        # _attach_sl_verified with an empty id failed all 4 attempts — and so
+        # did the every-loop repair, which retries with the same stored id and
+        # therefore could never fix the position either. This is the write-side
+        # twin of the read-side stale-id defect in `_broker_level_state`.
+        pid = str(pos.get("id") or pos.get("positionId") or position_id or "")
         vol = _f(pos.get("qty")) or 0.0
         side = pos.get("side") or "buy"
         sl_val = float(sl) if sl is not None else (_f(pos.get("stopLoss")) or 0.0)
         tp_val = float(tp) if tp is not None else (_f(pos.get("takeProfit")) or 0.0)
         ok, info = self._mt.edit_position(
-            str(position_id), self._broker_sym(symbol or pos.get("symbol") or ""),
+            pid, self._broker_sym(symbol or pos.get("symbol") or ""),
             side, vol, sl=sl_val, tp=tp_val)
         return ok, info
 
@@ -584,9 +624,11 @@ class MTAdapter:
         sym = self._broker_sym(pos.get("symbol") or "")
         side = pos.get("side") or "buy"
         vol = _f(pos.get("qty")) or 0.0
+        # Same rule as modify_position: close the position we actually located.
+        pid = str(pos.get("id") or pos.get("positionId") or position_id or "")
         if qty and vol and float(qty) < vol - 1e-9:
-            return self._mt.close_partially(str(position_id), float(qty), sym, side)
-        return self._mt.close_position(str(position_id), vol, sym, side)
+            return self._mt.close_partially(pid, float(qty), sym, side)
+        return self._mt.close_position(pid, vol, sym, side)
 
     def close_all_positions(self) -> None:
         """Account-wide flatten (the TL DELETE /positions call). MT has no such

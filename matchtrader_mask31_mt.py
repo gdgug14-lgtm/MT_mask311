@@ -3433,7 +3433,32 @@ class XJNBot:
             return
         lv = self.levels.get(pair)
         if lv is None:
-            return
+            # NEVER silent. A fill with no prior-day levels used to return here
+            # with no log, no alert and NO STOP at all, leaving an untracked,
+            # naked position on the account — the §136 failure mode, entered
+            # straight from _sync_fills_and_arm. Try to recover the levels from
+            # candles first; if that fails, say so loudly so a human can act.
+            self.log.critical(
+                f"🚨 [{pair}] a position FILLED but no prior-day levels are "
+                f"available — no stop can be computed for {position_id}. "
+                f"Attempting to recover the levels.")
+            try:
+                lv = self._levels_for_recovery(pair)
+            except Exception as e:
+                self.log.warning(f"[{pair}] level recovery failed: {e}")
+                lv = None
+            if lv is not None:
+                self.levels[pair] = lv
+                self.log.warning(f"[{pair}] prior-day levels RECOVERED from candles")
+            else:
+                self.log.critical(
+                    f"🚨 [{pair}] POSITION {position_id} IS UNPROTECTED — a fill "
+                    f"with no levels could not be recovered. SET THE STOP MANUALLY.")
+                self.tg.send(
+                    f"🚨 {pair} FILLED with no levels — NO STOP ATTACHED\n"
+                    f"position {position_id} | entry {entry} | {direction}\n"
+                    f"Levels could not be recovered. SET THE STOP MANUALLY NOW.")
+                return
         if entry is None:
             # fall back to the stop price (gap fill at open)
             entry = lv["high"] if direction == "long" else lv["low"]

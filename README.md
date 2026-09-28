@@ -104,6 +104,33 @@ lock event on a $5,000 account) — see RESULTS.md §132 before raising risk aga
   take-profit, then edit with `tpPrice=0` → the target was gone). `None` now
   means "keep the broker's current level" for **both** levels; an explicit `0`
   still clears one.
+- 🔴 **THE ROOT CAUSE OF THE MISSING STOPS (fixed 2026-09-28): the fill was
+  never seen.** `get_orders_history` SYNTHESIZES fill rows, and its guard
+  compared the pending order's stored TL symbol against the position row's
+  BROKER symbol with a raw `(symbol, side)` tuple:
+  `("NAS100", "buy")` vs `{("NDX100", "buy")}` — **never equal.** So no fill
+  row was emitted, `_sync_fills_and_arm` never fired, and the bot never armed a
+  stop, never tracked the trade and never ran TP1/TP2/EOD on it. The mapping is
+  identity for USDJPY/XAUUSD, which is why only NAS100 went naked: a 24-day
+  review of the broker's closed positions shows NDX100 **3 of 4** closes with
+  `stopLoss = 0` and held **131-316 minutes**, against USDJPY **0 of 5**. The
+  matching is now alias-aware. (The single NDX100 that DID carry a stop was
+  open across a restart, so the boot ADOPTION path — which reads a real id off
+  the positions row — attached it. That asymmetry is the proof.)
+- 🔴 **Edits/closes now target the position actually LOCATED (fixed
+  2026-09-28):** `find_position` falls back to matching by SYMBOL, so an empty or
+  stale id still resolves a real position — but `modify_position` then sent the
+  caller's id anyway and the broker answered
+  `HTTP 410: Position with id  not found for client: 2061288`. Proven live: every
+  `_attach_sl_verified` with an EMPTY id failed all 4 attempts **and raised a
+  false `UNPROTECTED` alarm**, and the every-loop repair failed identically
+  because it retries with the same stored id — so it could never fix it. The
+  write is now the twin of the read: the located position's id is what goes out.
+- 🔴 **A fill with no prior-day levels is no longer SILENT (fixed 2026-09-28):**
+  `_arm_position` used to `return` immediately — no log, no alert, no stop —
+  leaving an untracked naked position. It now logs CRITICAL, tries to RECOVER
+  the levels from candles, and if that fails raises a 🚨 Telegram naming the
+  position so a human can set the stop.
 - Adapter: `mt_adapter.py` exposes the TradeLocker client surface over the
   Match-Trader API (`matchtrader_client.py`), so the bot body is byte-equivalent
   to the deployed TradeLocker original (`azmamax7/Mask31` @ e25fd6d)
@@ -112,8 +139,14 @@ lock event on a $5,000 account) — see RESULTS.md §132 before raising risk aga
   credentials — this repo must stay PRIVATE. They are also in git history
   (`e720d32`, `ec2fc29`), so deleting the file does not remove them: ROTATE if ever
   exposed.
-- Tests: `python3 test_mask31_mt.py` (339 checks) + `python3 test_mt_adapter.py`
-  (46) — 385 checks, all offline (`test_atr_gate.py` went with `atr_gate.py`)
+- Tests: `python3 test_mask31_mt.py` (346 checks) + `python3 test_mt_adapter.py`
+  (61) — 407 checks, all offline (`test_atr_gate.py` went with `atr_gate.py`)
+- ✅ **Live-verified on the real demo account (2026-09-28):** 28/28 checks on a
+  0.01-lot position — the adapter's `None` semantics, the level readers, the
+  verified stop attach, the TP backstop, and the every-loop net genuinely
+  re-attaching a stop and a target the broker had dropped, including with a
+  STALE and with an EMPTY stored position id. Account flat afterwards and the
+  bot's resting entry orders byte-identical.
 - ⚠️ **The offline suites could not have caught the alias/margin bugs**: they stub
   the *adapter*, so they never exercised the real `MatchTraderClient` symbol
   resolution. Anything that depends on a broker SYMBOL resolution needs a live

@@ -357,6 +357,92 @@ def test_fail_closed():
           a.get_open_orders() is not None or True)
 
 
+def test_fill_detection_alias():
+    """A pending order placed under the TL name must still be seen to FILL when
+    the broker reports the position under its own symbol.
+
+    Live 2026-09-28: the fill guard compared the stored TL symbol with the
+    position row's broker symbol using a raw `(symbol, side)` tuple, so
+    ("NAS100", "buy") never matched ("NDX100", "buy"). No fill row was emitted,
+    so the bot never armed a stop, never tracked the trade, and never ran
+    TP1/TP2/EOD on it. That is exactly why 3 of 4 NDX100 closes in 24 days
+    carried `stopLoss = 0` and were held 131-316 minutes, while USDJPY (an
+    identity mapping) was 0 of 5.
+    """
+    print("adapter: fill detection across a symbol ALIAS (NAS100 -> NDX100):")
+    a = mk()
+    ok, oid = a.place_stop_order("NAS100", "buy", 0.10, 30716.75)
+    assert ok
+    check("pending context stores the TL symbol", a._pending[oid]["symbol"] == "NAS100")
+    # the broker opens the position under its OWN symbol
+    a._mt.positions = [{"id": "posNDX", "symbol": "NDX100", "volume": "0.10",
+                        "side": "buy", "openPrice": "30716.90"}]
+    h = a.get_orders_history(limit=10)
+    fills = [r for r in h if r["id"] == oid]
+    check("fill row IS synthesized when the broker symbol differs (alias)",
+          bool(fills) and fills[0]["status"] == "Filled", str(fills))
+    check("fill row carries the BROKER position id",
+          bool(fills) and fills[0]["positionId"] == "posNDX", str(fills))
+    check("the resolved position id is remembered for exact lookups",
+          str(a._pending[oid].get("position_id")) == "posNDX", str(a._pending.get(oid)))
+    h2 = a.get_orders_history(limit=10)
+    f2 = [r for r in h2 if r["id"] == oid]
+    check("...and the next pass still reports the fill",
+          bool(f2) and f2[0]["status"] == "Filled" and f2[0]["positionId"] == "posNDX",
+          str(f2))
+    # side disambiguation: a SELL position must not satisfy a BUY pending order
+    b = mk()
+    ok2, oid2 = b.place_stop_order("NAS100", "buy", 0.10, 30716.75)
+    b._mt.positions = [{"id": "posShort", "symbol": "NDX100", "volume": "0.10",
+                        "side": "sell", "openPrice": "30716.90"}]
+    hb = b.get_orders_history(limit=10)
+    check("a same-symbol OPPOSITE-side position is not taken as the fill",
+          not any(r["id"] == oid2 and r["status"] == "Filled" for r in hb), str(hb))
+
+
+def test_edit_uses_located_position_id():
+    """The edit must carry the id of the position actually LOCATED, not the
+    caller's. `find_position` falls back to matching by SYMBOL, so an empty or
+    stale id still resolves a real position — but the old code sent the
+    caller's id anyway, and the broker answered
+    `HTTP 410: Position with id  not found for client: 2061288`.
+
+    Proven live 2026-09-28: every verified stop attach with an EMPTY position id
+    failed all 4 attempts (and raised a false UNPROTECTED alarm), and the
+    every-loop repair failed identically because it retries with the same
+    stored id — so it could never fix the position either.
+    """
+    print("adapter: edit/close target the LOCATED position, not the caller's id:")
+    a = mk()
+    a._mt.positions = [{"id": "pos1", "symbol": "XAUUSD", "volume": "0.04",
+                        "side": "buy", "openPrice": "2412.55",
+                        "stopLoss": 0, "takeProfit": 0}]
+    ok, msg = a.modify_position("", sl=2405.0, symbol="XAUUSD")
+    check("EMPTY id: edit succeeds via the symbol fallback", ok, msg)
+    check("...and carries the REAL position id",
+          a._mt.edits[-1][0] == "pos1", str(a._mt.edits[-1]))
+    check("...and the stop actually reached the position row",
+          abs(float(a._mt.positions[0]["stopLoss"]) - 2405.0) < 1e-9,
+          str(a._mt.positions[0]))
+    ok, msg = a.modify_position("STALE-ID", sl=2401.0, symbol="XAUUSD")
+    check("STALE id: edit succeeds via the symbol fallback", ok, msg)
+    check("...and still carries the REAL position id",
+          a._mt.edits[-1][0] == "pos1", str(a._mt.edits[-1]))
+    check("...and that stop reached the row too",
+          abs(float(a._mt.positions[0]["stopLoss"]) - 2401.0) < 1e-9,
+          str(a._mt.positions[0]))
+    # a normal edit still works, and closes still fail CLOSED on unknown ids
+    ok, msg = a.modify_position("pos1", sl=2400.0, symbol="XAUUSD")
+    check("a plain edit by real id still works",
+          ok and a._mt.edits[-1][0] == "pos1", str(a._mt.edits[-1]))
+    check("close_position with an UNKNOWN id fails closed (never closes the wrong thing)",
+          a.close_position("STALE-ID") == (False, "position-not-found"),
+          str(a.close_position("STALE-ID")))
+    ok, msg = a.close_position("pos1")
+    check("close_position by real id still closes",
+          ok and a._mt.closes[-1][0] == "pos1", str(a._mt.closes))
+
+
 def main():
     test_account_state()
     test_position_rows()
@@ -369,6 +455,8 @@ def main():
     test_margin_uses_effective_leverage()
     test_close_all()
     test_count_cap_support()
+    test_fill_detection_alias()
+    test_edit_uses_located_position_id()
     test_fail_closed()
     print(f"\n{'=' * 50}\n{PASS} passed, {FAIL} failed")
     return 0 if FAIL == 0 else 1
