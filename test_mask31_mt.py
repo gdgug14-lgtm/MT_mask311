@@ -2783,6 +2783,87 @@ def test_tp1_slice_failure_safety():
           t.get("tp1_closed") is True and t.get("tp1_done") is True, str(t))
 
 
+def test_aggregate_margin_guard():
+    """The guard must hold for the BOOK, not one leg at a time.
+
+    Live 2026-09-28 with the per-instrument margins corrected: XAUUSD
+    $13,822/lot, USDJPY $1,000/lot, NAS100 $30,340/lot against a $3,766 budget
+    (75% of $5,021). Gold + NAS100 at the book's own sizing is $4,416 = 117%,
+    yet each leg passes a per-position test on its own — which is exactly how
+    the over-commitment stayed invisible.
+    """
+    print("\naggregate margin guard (the BOOK must fit, not just one leg):")
+    bal = 5021.23
+    cap = max(bal, bot.CHALLENGE_INITIAL_BALANCE) * bot.MARGIN_BUDGET_FRAC
+    check("the reference budget is 75% of the balance",
+          abs(cap - 3765.92) < 0.05, f"{cap:.2f}")
+
+    c = FakeClient()
+    b = _make_bot(client=c)
+    del b._margin_ok                      # use the REAL guard, not the stub
+    b.specs["XAUUSD"] = {"marginPerLot": 13822.20}
+    b.specs["USDJPY"] = {"marginPerLot": 1000.00}
+    b.specs["NAS100"] = {"marginPerLot": 30339.76}
+    check("a lone USDJPY leg passes", b._margin_ok("USDJPY", 0.52, bal) is True)
+    check("NAS100 alone passes", b._margin_ok("NAS100", 0.10, bal) is True)
+    check("gold alone passes", b._margin_ok("XAUUSD", 0.10, bal) is True)
+
+    # commit a NAS100 resting entry -> gold must now be REFUSED
+    c.open_orders = [{"id": "O-NDX", "symbol": "NDX100", "side": "buy",
+                      "qty": 0.10, "type": "STOP", "status": "Open"}]
+    b.pending_orders["NAS100"]["long"] = "O-NDX"
+    check("gold is REFUSED once NAS100 is committed (117% of budget)",
+          b._margin_ok("XAUUSD", 0.10, bal) is False)
+    check("...and that pair really is over budget",
+          13822.20 * 0.10 + 30339.76 * 0.10 > cap,
+          f"{13822.20*0.10 + 30339.76*0.10:,.0f} vs {cap:,.0f}")
+    check("...while USDJPY beside NAS100 still FITS (94%)",
+          b._margin_ok("USDJPY", 0.52, bal) is True,
+          f"{1000*0.52 + 30339.76*0.10:,.0f} vs {cap:,.0f}")
+
+    # a LONG and a SHORT stop on one pair can never both fill -> reserve ONCE
+    c2 = FakeClient()
+    b2 = _make_bot(client=c2)
+    del b2._margin_ok
+    b2.specs["XAUUSD"] = {"marginPerLot": 13822.20}
+    b2.specs["USDJPY"] = {"marginPerLot": 1000.00}
+    c2.open_orders = [{"id": "L1", "symbol": "XAUUSD", "side": "buy", "qty": 0.10,
+                       "type": "STOP", "status": "Open"},
+                      {"id": "S1", "symbol": "XAUUSD", "side": "sell", "qty": 0.10,
+                       "type": "STOP", "status": "Open"}]
+    b2.pending_orders["XAUUSD"]["long"] = "L1"
+    b2.pending_orders["XAUUSD"]["short"] = "S1"
+    committed2, parts2, _ = b2._committed_margin()
+    check("both sides of ONE pair reserve the slot once (max, not sum)",
+          abs(committed2 - 1382.22) < 0.05, f"{committed2} parts={parts2}")
+    check("...and a second pair still fits beside it",
+          b2._margin_ok("USDJPY", 0.52, bal) is True)
+
+    # an X-J-N and an ORB position on the SAME symbol CAN coexist -> summed
+    c3 = FakeClient()
+    b3 = _make_bot(client=c3)
+    del b3._margin_ok
+    b3.specs["XAUUSD"] = {"marginPerLot": 13822.20}
+    c3.open_positions = [{"id": "PX1", "symbol": "XAUUSD", "side": "buy",
+                          "qty": 0.10, "openPrice": "4151.0"},
+                         {"id": "PX2", "symbol": "XAUUSD", "side": "buy",
+                          "qty": 0.10, "openPrice": "4151.0"}]
+    b3.trades["XAUUSD"] = {"open": True, "position_id": "PX1"}
+    b3.orb_trades["XAUUSD"] = {"open": True, "position_id": "PX2"}
+    committed3, parts3, _ = b3._committed_margin()
+    check("an X-J-N and an ORB position on the SAME symbol ARE both counted",
+          abs(committed3 - 2 * 1382.22) < 0.05, f"{committed3} parts={parts3}")
+
+    # an unmeasured pair keeps the old permissive behaviour (never a new
+    # silent no-trade), and a real over-commit is still reported
+    c4 = FakeClient()
+    b4 = _make_bot(client=c4)
+    del b4._margin_ok
+    b4.specs["EURUSD"] = {}
+    check("an unmeasured pair is still allowed (unchanged)",
+          b4._margin_ok("EURUSD", 1.0, bal) is True)
+
+
 def run_all():
     test_constants()
     test_prior_day_levels()
@@ -2813,6 +2894,7 @@ def run_all():
     test_day_setup_cap_env_override()
     test_cli()
     test_sizing_guard_25pct()
+    test_aggregate_margin_guard()
     test_orb_xjn_slot_coexistence_and_bool_cancel()
     test_restart_day_ownership()
     test_credential_wiring()

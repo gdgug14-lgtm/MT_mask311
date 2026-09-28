@@ -1459,13 +1459,116 @@ class XJNBot:
                 self.log.info(f"[{p}] measured margin: ${margin_per_lot:.2f} per 1.0 lot")
             self._save_state()
 
-    def _margin_ok(self, symbol: str, lots: float, balance: float) -> bool:
-        """Estimated margin (measured per lot × lots) must fit the account."""
-        spec = self.specs.get(symbol) or {}
+    def _margin_for_lots(self, pair: str, lots: float) -> Optional[float]:
+        """Margin the broker holds for `lots` of `pair`, or None when that
+        pair's per-lot margin was never measured."""
+        spec = self.specs.get(pair) or {}
         per_lot = spec.get("marginPerLot")
         if not per_lot:
+            return None
+        try:
+            return float(per_lot) * float(lots or 0.0)
+        except (TypeError, ValueError):
+            return None
+
+    def _committed_margin(self) -> Tuple[float, List[str], bool]:
+        """Margin the account must hold if EVERY leg that can be open at once
+        were open. Returns (total, breakdown, complete).
+
+        Grouped per (pair, slot) and taking the LARGER of the slot's open
+        position and its resting entry, because:
+          * MT charges margin only on OPEN positions, so a resting STOP costs
+            nothing TODAY — but it can fill at any moment, and every leg comes
+            off the same prior-day levels, so it must be reserved for;
+          * the fill handler cancels the opposite resting order, so at most ONE
+            position per pair per slot can exist (hence max, not sum);
+          * the X-J-N and ORB slots CAN both hold the same symbol, so the two
+            books ARE summed.
+        Summing every resting order instead would over-reserve (a long+short
+        pair of stops can never both fill) and starve the book.
+        """
+        complete = True
+        try:
+            pos_rows = self.client.get_open_positions() or []
+        except Exception:
+            pos_rows = []
+        try:
+            ord_rows = self.client.get_open_orders() or []
+        except Exception:
+            ord_rows = []
+        by_pos_id: Dict[str, Dict] = {}
+        for p in pos_rows:
+            pid = str(self._row_value(p, "id", "positionId") or "")
+            if pid:
+                by_pos_id[pid] = p
+        by_ord_id: Dict[str, Dict] = {}
+        for o in ord_rows:
+            oid = str(self._row_value(o, "id", "orderId") or "")
+            if oid:
+                by_ord_id[oid] = o
+
+        def _qty(row) -> float:
+            try:
+                return float(self._row_value(row, "qty", "volume") or 0.0)
+            except (TypeError, ValueError):
+                return 0.0
+
+        total = 0.0
+        parts: List[str] = []
+        books = ((getattr(self, "trades", None) or {},
+                  getattr(self, "pending_orders", None) or {}, "xjn"),
+                 (getattr(self, "orb_trades", None) or {},
+                  getattr(self, "orb_pending_orders", None) or {}, "orb"))
+        for trades, pend, slot in books:
+            for pair in (self.combo if slot == "xjn" else ORB_PAIRS):
+                levels: List[float] = []
+                t = trades.get(pair) or {}
+                pid = str(t.get("position_id") or "")
+                if t.get("open") and pid and pid in by_pos_id:
+                    m = self._margin_for_lots(pair, _qty(by_pos_id[pid]))
+                    if m is None:
+                        complete = False
+                    else:
+                        levels.append(m)
+                for direction in ("long", "short"):
+                    oid = str((pend.get(pair) or {}).get(direction) or "")
+                    if not oid or oid not in by_ord_id:
+                        continue
+                    m = self._margin_for_lots(pair, _qty(by_ord_id[oid]))
+                    if m is None:
+                        complete = False
+                    else:
+                        levels.append(m)
+                if levels:
+                    slot_m = max(levels)
+                    total += slot_m
+                    parts.append(f"{pair}/{slot}={slot_m:,.0f}")
+        return total, parts, complete
+
+    def _margin_ok(self, symbol: str, lots: float, balance: float) -> bool:
+        """AGGREGATE margin guard: this leg PLUS everything already committed
+        must fit the budget TOGETHER — not merely this leg on its own.
+
+        Live 2026-09-28, once the per-instrument margins were corrected: XAUUSD
+        $13,822/lot, USDJPY $1,000/lot, NAS100 $30,340/lot against a $3,766
+        budget. At the book's own sizing gold + NAS100 alone is $4,416 = 117%,
+        while each leg passes a per-position test comfortably — which is exactly
+        how the over-commitment stayed invisible.
+        """
+        mine = self._margin_for_lots(symbol, lots)
+        if mine is None:
             return True   # no measurement → let the broker reject if it wants
-        return (per_lot * lots) <= max(balance, CHALLENGE_INITIAL_BALANCE) * MARGIN_BUDGET_FRAC
+        cap = max(balance, CHALLENGE_INITIAL_BALANCE) * MARGIN_BUDGET_FRAC
+        committed, parts, complete = self._committed_margin()
+        total = committed + mine
+        if total <= cap:
+            return True
+        self.log.warning(
+            f"[{symbol}] aggregate margin guard: {symbol}={mine:,.0f} + "
+            f"committed[{', '.join(parts) or '-'}] = {total:,.0f} exceeds the "
+            f"{MARGIN_BUDGET_FRAC:.0%} budget {cap:,.0f}"
+            + ("" if complete else " (some legs UNMEASURED — this is a LOWER bound)"))
+        return False
 
     # ── Mask31 Winner 2%: the setups-per-day cap ──
     def _ensure_setup_bookkeeping(self):
@@ -2905,9 +3008,11 @@ class XJNBot:
             self.log.warning(f"[{pair}] lot size 0 — skipping orders")
             return
         if not self._margin_ok(pair, lots, balance):
-            self.log.warning(f"[{pair}] margin guard: {lots} lots would exceed the "
+            self.log.warning(f"[{pair}] aggregate margin guard: {lots} lots ALONGSIDE "
+                             f"the legs already committed would exceed the "
                              f"{MARGIN_BUDGET_FRAC:.0%} margin budget — skipping orders")
-            self.tg.send(f"⚠️ {pair} margin guard blocked {lots} lots")
+            self.tg.send(f"⚠️ {pair} margin guard blocked {lots} lots "
+                         f"(would over-commit the book)")
             return
         # 25%-TP1 representability guard (§79): the exit closes 25% at TP1 and
         # runs 75% to TP2. If the broker volume step cannot represent that 25%
@@ -3061,9 +3166,11 @@ class XJNBot:
         if not self._day_setup_cap_ok(pair, "orb", balance):
             return "cap"
         if not self._margin_ok(pair, lots, balance):
-            self.log.warning(f"[{pair}] ORB margin guard: {lots} lots exceed the "
-                             f"{MARGIN_BUDGET_FRAC:.0%} margin budget — skipping")
-            self.tg.send(f"⚠️ {pair} ORB margin guard blocked {lots} lots")
+            self.log.warning(f"[{pair}] ORB aggregate margin guard: {lots} lots "
+                             f"ALONGSIDE the legs already committed would exceed "
+                             f"the {MARGIN_BUDGET_FRAC:.0%} margin budget — skipping")
+            self.tg.send(f"⚠️ {pair} ORB margin guard blocked {lots} lots "
+                         f"(would over-commit the book)")
             return
         ok_l = ok_s = None
         id_l = id_s = ""

@@ -94,8 +94,18 @@ lock event on a $5,000 account) — see RESULTS.md §132 before raising risk aga
   `mt_common.margin_per_volume_for`, the single measured/cross-checked helper
   (which reproduces the historically measured **$999.99/lot** for USDJPY exactly).
   `MATCHTRADER_ACCOUNT_LEVERAGE` overrides the 1:100 base.
-  ⚠️ Residual: the guard is **per position, not aggregate** — with correct margins,
-  three concurrent legs can exceed the 75% budget even though each passes alone.
+- 🔴 **The margin guard is now AGGREGATE (fixed 2026-09-28):** it used to test
+  each leg alone against the 75% budget, so with the corrected per-instrument
+  margins the book could over-commit while every leg passed its own check —
+  gold + NAS100 is **$4,416 = 117%** of a $3,766 budget. It now reserves margin
+  for everything that could be open at once: every OPEN position **plus every
+  RESTING entry** (MT charges margin only on open positions, so a resting STOP
+  costs nothing *today* — but it can fill at any moment, and all legs come off
+  the same prior-day levels). Grouped per (pair, slot), taking the **larger** of
+  a slot's open position and its resting entry — the fill handler cancels the
+  opposite side, so only one position per pair per slot can exist — while the
+  **X-J-N and ORB books are summed**, since both may hold the same symbol.
+  Gold + NAS100 is now refused; USDJPY + NAS100 still places at 94%.
 - 🔴 **Adapter `None` semantics (fixed 2026-09-28):** MT's `position/edit` is a
   **full-state replace** — `slPrice` AND `tpPrice` are always sent, and `0`
   means "no level of this kind". TradeLocker PATCHes instead and simply OMITS an
@@ -139,8 +149,8 @@ lock event on a $5,000 account) — see RESULTS.md §132 before raising risk aga
   credentials — this repo must stay PRIVATE. They are also in git history
   (`e720d32`, `ec2fc29`), so deleting the file does not remove them: ROTATE if ever
   exposed.
-- Tests: `python3 test_mask31_mt.py` (346 checks) + `python3 test_mt_adapter.py`
-  (61) — 407 checks, all offline (`test_atr_gate.py` went with `atr_gate.py`)
+- Tests: `python3 test_mask31_mt.py` (357 checks) + `python3 test_mt_adapter.py`
+  (61) — 418 checks, all offline (`test_atr_gate.py` went with `atr_gate.py`)
 - ✅ **Live-verified on the real demo account (2026-09-28):** 28/28 checks on a
   0.01-lot position — the adapter's `None` semantics, the level readers, the
   verified stop attach, the TP backstop, and the every-loop net genuinely
