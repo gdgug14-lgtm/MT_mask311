@@ -4,7 +4,10 @@ Mask31 Winner 2% — live Match-Trader bot (FundingPips 2-Step Pro evaluation)
 ═══════════════════════════════════════════════════════════════════════════════
 Platform   : Match-Trader (FundingPips) via mt_adapter.MTAdapter
 Instruments: XAUUSD + USDJPY + NAS100 (X-J-N) + XAUUSD + USDJPY (ORB)
-Strategy   : **Mask31 Winner 2%** (2026-09-27) — the plain Mask31 winner-A book:
+Strategy   : **Mask31 winner-A book** (2026-09-27), RE-CONFIGURED 2026-09-29 —
+             the plain Mask31 winner-A book. The "Winner 2%" label refers to
+             the 2026-09-27 fit; the 2026-09-29 re-config changed THREE knobs
+             only (risk 1.25%/leg, all 5 slots eligible, concurrent cap 3).
 
              [X-J-N slot — NEW 25%-TP1 exit structure]
                BUY STOP  at prior day's high / SELL STOP at prior day's low
@@ -17,15 +20,18 @@ Strategy   : **Mask31 Winner 2%** (2026-09-27) — the plain Mask31 winner-A boo
                the range locks (~02:00 UTC), max ORB_MAX_TRADES fills/day
                stop = 1.0 × range, single TP at +2R, stop-first exits,
                EOD flatten, 16:30-ET cutoff (same as X-J-N).
-               ORB risk = ORB_RISK_MULT × the 2.0% X-J-N risk per trade.
+               ORB risk = ORB_RISK_MULT × the 1.25% X-J-N risk per trade.
                (This file: ORB_RISK_MULT = 0.25)
 
-             Day cap : at most DAY_SETUP_CAP = 2 SETUPS per broker day, in the
+             Day cap : at most DAY_SETUP_CAP = 5 SETUPS per broker day, in the
                funding engine's admission order (XAUUSD/USDJPY/NAS100 X-J-N,
-               then ORB XAUUSD, ORB USDJPY). NOT a concurrency cap: the book
-               holds overlapping positions by design and the daily-DD firewall
-               (not a trade-count cap) bounds the day's loss.
-             Risk    : RISK_PCT = 2.0% of $5,000 per X-J-N leg (dynamic
+               then ORB XAUUSD, ORB USDJPY) — i.e. EVERY slot may trade
+               (2026-09-29; the cap was 2 of 5 until then).
+             Trade cap: at most MAX_OPEN_TRADES = 3 positions OPEN at once,
+               across BOTH books (the §118 cap, restored 2026-09-29 at 3;
+               §134 had removed it). Evaluated when an entry is placed, from
+               the BROKER's own open-position count, fail-closed.
+             Risk    : RISK_PCT = 1.25% of $5,000 per X-J-N leg (dynamic
                        multiplier by balance: 0.25/0.50/0.75/1.00×).
              No ATR gate (removed 2026-09-27 — it is HARMFUL on the pass-window
              metric this strategy is selected on: RESULTS.md §§130/131/132).
@@ -34,9 +40,12 @@ FP rules   : Step1 +6% ($300) | Step2 +6% ($300) | static floor 6% ($4,700)
              closed, >= 2 per step | Day boundary: server date (UTC+3)
              Daily-DD lock: at −3% day P&L + 0.5% ($25) buffer, close ALL + stop
 
-Backtest   : 90.0% of OOS 60-day pass windows (TRAIN 63.6%) on ideal fills;
-             §132 shows that is a clean-fill CEILING — ≈70–80% at realistic
-             $10–15/event flatten slippage. Full accounting: RESULTS.md §§131–133.
+Backtest   : the §146 "all slots + concurrency 3" book: ties the 2-setup cap on
+             OOS 60-day windows (9P/1F = 90.0% ideal fill) but is WORSE under
+             §132's honest-fill stress (TRAIN 63.6% → 27.3% at $0 lock slip) and
+             holds 4-5 legs on 11.6% of days; at 1.25%/leg the guarded run is
+             90.0% OOS with the study's worst TRAIN stress floor (9.1%).
+             Full accounting: RESULTS.md §§131-133, §146, §147.1.
 
 Usage:
   python3 matchtrader_mask31_mt.py --test   # OFFLINE unit tests (NO broker/orders)
@@ -48,7 +57,8 @@ Platform: Match-Trader (FundingPips) via mt_adapter.MTAdapter — the TradeLocke
 client was swapped for the adapter; the bot body is byte-equivalent.
 Credentials: baked mt_credentials.DEFAULTS (env MATCHTRADER_* still wins).
 Env vars:
-  DAY_SETUP_CAP     = 2 (0 disables the Mask31 Winner 2% setups/day cap)
+  DAY_SETUP_CAP     = 5 (0 disables the setups/day cap)
+  MAX_OPEN_TRADES   = 3 (0 disables the concurrent-open-position cap)
   MAX_COMMITTED_RISK_USD (unused by default; the setups/day cap governs)
   BOT_STATE_DIR     = state directory (Railway volume)
   BOT_MOOD          = 1 (Phase 1 eval — the MT default) / 2 / 3
@@ -244,13 +254,15 @@ MARGIN_BUDGET_FRAC = 0.75
 
 # ── Strategy parameters (LOCKED from the backtest — see X-J-N.md) ─────────
 CHALLENGE_INITIAL_BALANCE = ACCOUNT_SIZE
-RISK_PCT            = 0.02             # 2.0% of configured account size
-                                       # ── Mask31 Winner 2% (2026-09-27): §131/§132 picked
-                                       # the Mask31 winner-A book at 2.0%/leg. OOS 60-day
-                                       # pass windows 70.0% (1.25%) -> 90.0% (2.0%) ideal
-                                       # fill. See RESULTS.md §132 for the DEPENDENCY:
-                                       # the 90% is a clean-fill ceiling; at realistic
-                                       # ~$10-15 flatten slippage it is ~70-80%.
+RISK_PCT            = 0.0125           # 1.25% of configured account size
+                                       # ── 2026-09-29 re-config (user, §152): risk back to
+                                       # 1.25%/leg, all 5 slots eligible, §118 concurrent
+                                       # cap restored at 3. §132: flat 1.25% is the
+                                       # slippage-proof risk — 70.0% of OOS pass windows
+                                       # held FLAT through $20/event of lock slippage while
+                                       # 2.0% fell 90% -> 60%. §147.1: all-slots +
+                                       # margin guard @1.25% = 90.0% OOS, worst TRAIN
+                                       # stress floor (9.1%).
 STOP_FRAC           = 0.15             # stop_dist = 0.15 × prior-day range (tight)
 TP1_FRAC            = 1.0              # TP1 at +1R — close 25% here (bank 1R)
 TP2_FRAC            = 3.0              # TP2 at +3R — close the remaining 75% runner
@@ -272,7 +284,7 @@ DAILY_CAP_DOLLARS   = 0.0              # DISABLED — the daily-DD lock handles 
 # pairs where it is strong (XAU, USDJPY) as a SECOND slot per pair. NAS100 is
 # deliberately excluded — §67/§69-70 showed the ORB has no edge on NAS and
 # only adds fail tail. ORB legs are sized at ORB_RISK_MULT × the X-J-N risk.
-ORB_RISK_MULT     = 0.25              # 0.25× of the 2.0% X-J-N risk per ORB trade
+ORB_RISK_MULT     = 0.25              # 0.25× of the 1.25% X-J-N risk per ORB trade
 ORB_BARS          = 24                # opening range = first 24 M5 bars of the UTC day (00:00→01:55)
 ORB_START_MIN     = 0                 # range starts at 00:00 UTC
 ORB_STOP_FRAC     = 1.0               # ORB stop = 1.0 × opening-range width (sf1.0)
@@ -295,22 +307,32 @@ def risk_multiplier(balance: float) -> float:
     return 1.00                          # capped: no 1.25x / 1.5x risk-on bands
 
 
-# ── Mask31 Winner 2%: the setups-per-day cap (replaces the old §118
-#    concurrent-open-trade cap) ──────────────────────────────────────────────
-# The validated book admits at most DAY_SETUP_CAP SETUPS per day, in the
-# funding engine's own admission order (`nyrange_fp.ORDER`): X-J-N XAUUSD,
-# X-J-N USDJPY, X-J-N NAS100, then ORB XAUUSD, ORB USDJPY. A "setup" is one
-# (pair, slot) bracket — whole setups are admitted or dropped.
-#
-# This is NOT a cap on how many positions are OPEN at once. The book
-# deliberately holds overlapping positions (§131.4: the daily-DD firewall, not
-# a concurrency cap, is what bounds the day's loss), and its pass-window edge
-# was measured WITH that overlap. Cap the day's setups here; let the firewall
-# bound the day's dollars. Set DAY_SETUP_CAP=0 to disable.
+# ── The setups-per-day cap (ALL slots eligible since 2026-09-29) ────────────
+# The book admits at most DAY_SETUP_CAP SETUPS per day, in the funding
+# engine's own admission order (`nyrange_fp.ORDER`): X-J-N XAUUSD, X-J-N
+# USDJPY, X-J-N NAS100, then ORB XAUUSD, ORB USDJPY. A "setup" is one
+# (pair, slot) bracket — whole setups are admitted or dropped. At 5 EVERY slot
+# is eligible (2026-09-29: was 2 of 5). Set DAY_SETUP_CAP=0 to disable.
+# How many positions may be OPEN AT ONCE is bounded separately, by
+# MAX_OPEN_TRADES below — the two knobs are deliberately independent.
 # The admission order is the bot's own iteration order — COMBO_PAIRS
 # (XAUUSD, USDJPY, NAS100) at the X-J-N rollover, then ORB_PAIRS (XAUUSD,
 # USDJPY) once the opening range locks — which IS `nyrange_fp.ORDER`.
-DAY_SETUP_CAP = int(os.environ.get("DAY_SETUP_CAP", "2"))
+DAY_SETUP_CAP = int(os.environ.get("DAY_SETUP_CAP", "5"))
+
+# ── §118 concurrent-open-trade cap — RESTORED 2026-09-29 at 3 ───────────────
+# §134 removed this in favour of the setups/day cap above. With all five slots
+# now eligible it is the knob that bounds how many positions the book can carry
+# AT ONCE: a new setup is not placed while MAX_OPEN_TRADES positions are
+# already open on our symbols, across BOTH books (X-J-N + ORB).
+# Counted from the BROKER's open positions — never from memory, so a restart or
+# an adoption cannot hide a leg — and FAIL-CLOSED: an unreadable broker counts
+# as "cap reached" (a false "full" skips an entry, which is safe; a false
+# "empty" would double the book, which is not). MAX_OPEN_TRADES=0 disables it.
+# It is evaluated when an entry is PLACED and the 21:00 rollover starts flat,
+# so in practice it binds on the ORB setup (~02:00), on a restart's repair
+# pass, and whenever the book is already carrying three legs.
+MAX_OPEN_TRADES = int(os.environ.get("MAX_OPEN_TRADES", "3"))
 
 # ── GOAT challenge rules ──────────────────────────────────────────────────
 # §120 RE-FIT: FundingPips 2 Step Pro daily DD = 3% of the higher of the
@@ -1331,7 +1353,7 @@ def compute_lot_size(symbol: str, stop_dist: float, balance: float) -> float:
 
 def compute_orb_lot_size(symbol: str, stop_dist: float, balance: float) -> float:
     """ORB sizing: the X-J-N constant-notional formula scaled by ORB_RISK_MULT
-    (0.5×/0.25× of the 2.0% risk — the de-risked ORB leg of Mask31)."""
+    (0.5×/0.25× of the 1.25% risk — the de-risked ORB leg of Mask31)."""
     risk_d = CHALLENGE_INITIAL_BALANCE * RISK_PCT * risk_multiplier(balance) \
         * ORB_RISK_MULT
     stop_pips = stop_dist / PIP_SIZE[symbol]
@@ -1646,6 +1668,43 @@ class XJNBot:
         self._ensure_setup_bookkeeping()
         return (self._admitted_day == self._broker_day()
                 and len(self._admitted_setups) >= DAY_SETUP_CAP)
+
+    # ── §118 concurrent-open-trade cap (restored 2026-09-29 at 3) ──
+    def _open_trade_count(self) -> int:
+        """How many of OUR positions are OPEN right now, across BOTH books
+        (X-J-N + ORB). Counts BROKER state, not memory, so a restart or an
+        adoption cannot hide a leg. Fail-closed: if the broker query fails,
+        report the cap as reached (a false 'full' skips an entry — safe; a
+        false 'empty' would double the book)."""
+        try:
+            positions = self.client.get_open_positions()
+        except Exception:
+            positions = None
+        if positions is None:
+            return MAX_OPEN_TRADES if MAX_OPEN_TRADES > 0 else 0
+        ours = 0
+        for row in positions or []:
+            if self._match_pair(row):
+                ours += 1
+        return ours
+
+    def _open_trade_cap_ok(self, pair: str, slot: str, balance: float) -> bool:
+        """True when placing one more leg keeps the book inside
+        MAX_OPEN_TRADES concurrent OPEN positions. MAX_OPEN_TRADES=0 disables."""
+        if MAX_OPEN_TRADES <= 0:
+            return True
+        open_n = self._open_trade_count()
+        if open_n >= MAX_OPEN_TRADES:
+            self.log.warning(
+                f"[{pair}] {slot} open-trade cap: {open_n} open >= limit "
+                f"{MAX_OPEN_TRADES} (band {risk_multiplier(balance)}x, "
+                f"MAX_OPEN_TRADES={MAX_OPEN_TRADES}) — skipping entry")
+            self.tg.send(
+                f"⛔ {pair}: {slot} entry skipped — {open_n} trade(s) already "
+                f"open (cap {MAX_OPEN_TRADES} at the "
+                f"{risk_multiplier(balance)}x band)")
+            return False
+        return True
 
     # ── Persistence ──
     @property
@@ -3073,6 +3132,12 @@ class XJNBot:
         if not self._day_setup_cap_ok(pair, "xjn", balance):
             self._day_setup_skipped[pair] = self._broker_day()
             return
+        # §118 concurrent-open cap (restored 2026-09-29). A blocked pair is
+        # stood down for the day exactly like a day-cap block, so the 5-minute
+        # repair pass neither retries it nor re-alerts.
+        if not self._open_trade_cap_ok(pair, "xjn", balance):
+            self._day_setup_skipped[pair] = self._broker_day()
+            return
         # BUY STOP at prior high, SELL STOP at prior low. SL/TP are attached
         # AFTER the fill (fill price unknown until then) — see _arm_position.
         ok_l = ok_s = None
@@ -3181,6 +3246,11 @@ class XJNBot:
             return
         if not self._day_setup_cap_ok(pair, "orb", balance):
             return "cap"
+        # §118 concurrent-open cap (restored 2026-09-29) — same treatment as the
+        # day cap: the ORB setup is dropped for the day rather than retried
+        # (and re-alerted) on every 3-s loop.
+        if not self._open_trade_cap_ok(pair, "orb", balance):
+            return "open_cap"
         if not self._margin_ok(pair, lots, balance, slot="orb"):
             self.log.warning(f"[{pair}] ORB aggregate margin guard: {lots} lots "
                              f"ALONGSIDE the legs already committed would exceed "
@@ -3289,9 +3359,10 @@ class XJNBot:
                 continue
             ran = True
             result = self._place_orb_orders(p, lv, balance, sides=tuple(sides))
-            if result == "cap":
-                # The day's setup budget is spent — latch the pair so it does
-                # not retry every loop (Mask31 Winner 2%).
+            if result in ("cap", "open_cap"):
+                # The day's setup budget is spent ("cap") or MAX_OPEN_TRADES is
+                # already reached ("open_cap") — latch the pair so it does not
+                # retry (and re-alert) every loop.
                 self.orb_day_computed[p] = today_utc
             elif all(self.orb_pending_orders[p][d] for d in sides):
                 self.orb_day_computed[p] = today_utc

@@ -2,35 +2,56 @@
 
 Same strategy, same rules, same guards — different platform API.
 
-## ⚙️ Strategy version: **Mask31 Winner 2%** (2026-09-27)
+## ⚙️ Strategy version: Mask31 winner-A book, re-configured 2026-09-29 (§152)
 
-The core strategy was re-fit to **Mask31 Winner 2%**: the plain Mask31 winner-A
-book at **2.0% per leg** (was 1.25%), with the **§123 pct70 ATR gate REMOVED**
-(`atr_gate.py` + `test_atr_gate.py` deleted, both call sites and the per-day
-cache dropped) and the old **§118 concurrent-open-trade cap REPLACED by the
-book's own setups/day cap** (`DAY_SETUP_CAP = 2`, in the engine's admission
-order — see below). The gate was measured HARMFUL on the pass-window metric that
-the strategy is selected on: it cut 68-78% of the legs and turned PASS windows
-into TIMEOUTs, taking Mask31 from **70.0% → 40.0%** of OOS 60-day windows
-(RESULTS.md §§130/131/132). ORB sizing is unchanged at `ORB_RISK_MULT = 0.25`.
+**Three knobs changed on 2026-09-29 — nothing else:**
 
-The day cap is a **setups-per-day** budget, NOT a concurrency cap. The validated
-book admits at most 2 setups per broker day in `nyrange_fp.ORDER` (XAUUSD/USDJPY/
-NAS100 X-J-N, then ORB XAUUSD, ORB USDJPY) and deliberately holds overlapping
-positions; the **daily-DD firewall**, not a trade-count cap, bounds the day's
-loss. A setup already admitted today is never re-counted, so a restart or a
-repair pass cannot burn a second slot.
+| knob | before | now |
+|---|---|---|
+| `RISK_PCT` (per X-J-N leg) | 2.0% | **1.25%** |
+| `DAY_SETUP_CAP` (setups per broker day) | 2 of 5 slots | **5 — every slot eligible** |
+| `MAX_OPEN_TRADES` (concurrent open) | *absent* | **3** |
 
-⚠️ The 2.0% number is a **clean-fill ceiling**. Under the §132 gap/slippage
-stress the pass rate falls to ≈70-80% at realistic flatten slippage ($10-15 per
-lock event on a $5,000 account) — see RESULTS.md §132 before raising risk again.
+That is the §146 **"all slots + concurrency 3"** book run at 1.25%/leg.
+History: the bot was re-fit to **Mask31 Winner 2%** on 2026-09-27 (2.0%/leg) with
+the **§123 pct70 ATR gate REMOVED** (`atr_gate.py` + `test_atr_gate.py` deleted,
+both call sites and the per-day cache dropped). The gate was measured HARMFUL on
+the pass-window metric the strategy is selected on: it cut 68-78% of the legs and
+turned PASS windows into TIMEOUTs, taking Mask31 from **70.0% → 40.0%** of OOS
+60-day windows (RESULTS.md §§130/131/132). ORB sizing is unchanged at
+`ORB_RISK_MULT = 0.25` (so ORB legs are 0.25 × 1.25% = 0.31% per trade, as they
+were before 2026-09-27).
+
+**The two caps are independent and both apply.** `DAY_SETUP_CAP` is a
+setups-per-**day** budget in `nyrange_fp.ORDER` (XAUUSD/USDJPY/NAS100 X-J-N,
+then ORB XAUUSD, ORB USDJPY); at 5 every slot is eligible. `MAX_OPEN_TRADES` —
+the §118 cap §134 had removed, restored here at 3 — bounds how many positions may
+be **open at once**, across BOTH books: a setup is not placed while 3 are already
+open, counted from the **broker's** own open positions and **fail-closed** (an
+unreadable broker counts as full, so a false "full" skips an entry rather than
+doubling the book). It is evaluated at placement, and the 21:00 rollover starts
+flat — so in practice it binds on the ORB setup (~02:00), on a restart's repair
+pass, and whenever the book already carries three legs. A setup already admitted
+today is never re-counted, so a restart or a repair pass cannot burn a second
+slot.
+
+⚠️ **Honest caveat (measured, not a guess):** §146 found all-slots + conc-3 a near
+no-op on the ideal-fill windows metric (it ties the 2-setup cap at 90% OOS) but
+**worse under §132's honest-fill stress** (TRAIN 63.6% → 27.3% at $0 lock
+slippage) because it holds 4-5 legs on 11.6% of days; §147.1 measured all-slots +
+guard @1.25% at **90.0% OOS with the study's worst TRAIN stress floor (9.1%)**.
+Flat 1.25%/leg *is* the slippage-proof risk (70.0% of OOS windows held flat
+through $20/event of lock slippage, vs 2.0% falling 90% → 60%) — see RESULTS.md
+§132, §146, §147.1 and §152.
 
 - Bot: `matchtrader_mask31_mt.py` (X-J-N 3-pair slot + ORB 0.25x slot, 25%-TP1
   exit, day ownership, twin defenses, skip-2, 16:30-ET cutoff, 20:55 EOD flatten,
   evaluation phases, dynamic risk bands 0.25x-1.0x)
 - Safety: daily-DD lock at **-$125** on a $5,000 day-open balance (3% line +
-  0.5%/$25 lock buffer, 3-s poll); **`DAY_SETUP_CAP = 2`** setups admitted per
-  broker day in the engine's admission order — `DAY_SETUP_CAP` env var, 0 disables
+  0.5%/$25 lock buffer, 3-s poll); **`DAY_SETUP_CAP = 5`** setups admitted per
+  broker day in the engine's admission order (**all five slots**), plus
+  **`MAX_OPEN_TRADES = 3`** positions open at once across both books — both
+  env-tunable, either 0 disables that cap
 - Every lock/breach/exit flatten is **VERIFIED**: MT closes positions one by one,
   so the guard closes, **re-queries the broker**, and retries (up to
   `MAX_FLATTEN_ATTEMPTS = 4`, 1 s apart) until the account is confirmed flat; the
@@ -188,6 +209,7 @@ and answers `403 / "Just a moment..."` to a plain `requests` handshake from a
 datacenter IP. The client falls back to `requests` if the import fails, but on
 Railway that fallback is exactly the crash-loop this dependency prevents (§126).
 
-Optional: `BOT_MOOD=1` (already the default), `DAY_SETUP_CAP`, `ACCOUNT_SIZE`,
+Optional: `BOT_MOOD=1` (already the default), `DAY_SETUP_CAP`, `MAX_OPEN_TRADES`,
+`ACCOUNT_SIZE`,
 and `ENABLE_XJN_<PAIR>` / `ENABLE_ORB_<PAIR>` to stand a single slot down. Boot log line 2 prints the
 resolved `State dir:` so the mount can be verified.

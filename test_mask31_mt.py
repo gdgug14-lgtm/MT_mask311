@@ -287,7 +287,7 @@ def test_constants():
     check("TP1_FRAC == 1.0", abs(bot.TP1_FRAC - 1.0) < 1e-9)
     check("TP2_FRAC == 3.0", abs(bot.TP2_FRAC - 3.0) < 1e-9)
     check("STOP_FRAC == 0.15", abs(bot.STOP_FRAC - 0.15) < 1e-9)
-    check("RISK_PCT == 2.0% (Mask31 Winner 2%)", abs(bot.RISK_PCT - 0.02) < 1e-9)
+    check("RISK_PCT == 1.25% (§152 re-config)", abs(bot.RISK_PCT - 0.0125) < 1e-9)
     check("MAX_TRADES_PER_DAY == 1", bot.MAX_TRADES_PER_DAY == 1)
     check("DAILY_CAP_DOLLARS disabled (0.0)", bot.DAILY_CAP_DOLLARS == 0.0)
     check("ORB_RISK_MULT == 0.25", abs(bot.ORB_RISK_MULT - 0.25) < 1e-9)
@@ -1691,14 +1691,12 @@ def test_restart_day_ownership():
           ok6 and b6.day_levels_computed is None, str(b6.day_levels_computed))
     b6._day_rollover(5000.0)
     placed6 = sorted({p[0] for p in c6.placed})
-    # Mask31 Winner 2%: the day admits at most 2 setups in admission order, so a
-    # 3-pair day places XAUUSD + USDJPY and stands NAS100 down (not a concurrency
-    # cap — see DAY_SETUP_CAP). The day is still latched by the rollover.
-    check("rollover admits the day's first 2 setups (Mask31 Winner 2% cap)",
-          placed6 == sorted(["XAUUSD", "USDJPY"]) and b6.day_levels_computed == b6._broker_day(),
+    # §152: DAY_SETUP_CAP = 5, so a 3-pair day places ALL THREE X-J-N pairs.
+    check("rollover admits all three X-J-N setups (DAY_SETUP_CAP=5)",
+          placed6 == sorted(["XAUUSD", "USDJPY", "NAS100"]) and b6.day_levels_computed == b6._broker_day(),
           f"placed={c6.placed}")
-    check("rollover stands the 3rd setup down at the cap",
-          b6._day_setup_skipped.get("NAS100") is not None, str(b6._day_setup_skipped))
+    check("no pair is stood down when every slot is eligible",
+          b6._day_setup_skipped.get("NAS100") is None, str(b6._day_setup_skipped))
     check("rollover still refuses the already-broken side",
           all(p[1] != "buy" for p in c6.placed), f"placed={c6.placed}")
 
@@ -1978,14 +1976,12 @@ def test_verified_flatten():
 
 
 def test_day_setup_cap():
-    print("\nMask31 Winner 2% setups/day cap (DAY_SETUP_CAP=2, engine admission order):")
-    check("DAY_SETUP_CAP == 2", bot.DAY_SETUP_CAP == 2, str(bot.DAY_SETUP_CAP))
-    check("iteration order == nyrange_fp.ORDER (X-J-N then ORB)",
-          [(p, "xjn") for p in bot.COMBO_PAIRS]
-          + [(p, "orb") for p in bot.ORB_PAIRS]
-          == [("XAUUSD", "xjn"), ("USDJPY", "xjn"), ("NAS100", "xjn"),
-              ("XAUUSD", "orb"), ("USDJPY", "orb")],
-          str(bot.COMBO_PAIRS) + str(bot.ORB_PAIRS))
+    # §152 raised the cap to 5, so the BLOCK path is only reachable with a lower
+    # cap — lower it here and restore it at the end of the test. (The 5-slot
+    # behaviour itself is covered by test_day_setup_cap_all_slots.)
+    print("\nsetups/day cap — BLOCK path (cap lowered to 2; production is 5):")
+    _saved_cap = bot.DAY_SETUP_CAP
+    bot.DAY_SETUP_CAP = 2
 
     b = _make_bot()
     # The first two setups of the day are admitted, in admission order.
@@ -2077,16 +2073,132 @@ def test_day_setup_cap():
     check("a day already at the cap latches on restart (not 'incomplete')",
           ok9 and b9.day_levels_computed == b9._broker_day(),
           str(b9.day_levels_computed))
+    bot.DAY_SETUP_CAP = _saved_cap
+
+
+def test_day_setup_cap_all_slots():
+    print("\nsetups/day cap — ALL SLOTS (§152: DAY_SETUP_CAP=5):")
+    check("DAY_SETUP_CAP == 5 (every slot may trade)", bot.DAY_SETUP_CAP == 5,
+          str(bot.DAY_SETUP_CAP))
+    check("iteration order == nyrange_fp.ORDER (X-J-N then ORB)",
+          [(p, "xjn") for p in bot.COMBO_PAIRS]
+          + [(p, "orb") for p in bot.ORB_PAIRS]
+          == [("XAUUSD", "xjn"), ("USDJPY", "xjn"), ("NAS100", "xjn"),
+              ("XAUUSD", "orb"), ("USDJPY", "orb")],
+          str(bot.COMBO_PAIRS) + str(bot.ORB_PAIRS))
+
+    ball = _make_bot()
+    for p, s in [("XAUUSD", "xjn"), ("USDJPY", "xjn"), ("NAS100", "xjn"),
+                 ("XAUUSD", "orb")]:
+        check(f"setup admitted ({p} {s})",
+              ball._day_setup_cap_ok(p, s, 5000.0) is True)
+        ball._mark_setup_admitted(p, s)
+    check("5th setup admitted (USDJPY orb)",
+          ball._day_setup_cap_ok("USDJPY", "orb", 5000.0) is True)
+    ball._mark_setup_admitted("USDJPY", "orb")
+    check("all five slots admitted", len(ball._admitted_setups) == 5,
+          str(ball._admitted_setups))
+    check("already-admitted setup re-checks True (no double count)",
+          ball._day_setup_cap_ok("XAUUSD", "xjn", 5000.0) is True)
+    check("still exactly 5 admitted after the re-check",
+          len(ball._admitted_setups) == 5, str(ball._admitted_setups))
+    check("a spent 5/5 day budget reads as spent",
+          ball._day_setup_budget_spent() is True)
+
+
+def test_open_trade_cap():
+    print("\n§152 concurrent-open-trade cap (MAX_OPEN_TRADES=3, restored):")
+    src_txt = inspect.getsource(bot)
+    check("MAX_OPEN_TRADES == 3", bot.MAX_OPEN_TRADES == 3,
+          str(bot.MAX_OPEN_TRADES))
+    check("counts the BROKER's open positions, not memory",
+          "get_open_positions" in inspect.getsource(bot.XJNBot._open_trade_count))
+
+    c = FakeClient()
+    c.open_positions = [
+        {"id": "P1", "qty": "0.10", "symbol": "XAUUSD", "open": True},
+        {"id": "P2", "qty": "0.10", "symbol": "NAS100", "open": True},
+    ]
+    b = _make_bot(client=c)
+    check("counts our positions across BOTH books",
+          b._open_trade_count() == 2, str(b._open_trade_count()))
+    check("under the cap -> placement allowed",
+          b._open_trade_cap_ok("USDJPY", "xjn", 5000.0) is True)
+
+    c.open_positions.append({"id": "P3", "qty": "0.10", "symbol": "USDJPY",
+                             "open": True})
+    check("count reaches 3", b._open_trade_count() == 3, str(b._open_trade_count()))
+    check("AT the cap -> placement refused",
+          b._open_trade_cap_ok("XAUUSD", "orb", 5000.0) is False)
+    tg_txt = " ".join(getattr(b.tg, "sent", []))
+    check("cap block is announced on Telegram",
+          "cap 3" in tg_txt and "already" in tg_txt, tg_txt[:100])
+
+    c2 = FakeClient()
+    c2.open_positions = [{"id": "F1", "qty": "0.10", "symbol": "EURUSD",
+                          "open": True}]
+    b2 = _make_bot(client=c2)
+    check("positions on symbols we do not trade never consume a slot",
+          b2._open_trade_count() == 0, str(b2._open_trade_count()))
+
+    c3 = FakeClient()
+    c3.get_open_positions = lambda: None
+    b3 = _make_bot(client=c3)
+    check("an unreadable broker counts as FULL (fail-closed)",
+          b3._open_trade_count() == 3
+          and b3._open_trade_cap_ok("XAUUSD", "xjn", 5000.0) is False)
+
+    lv = {"day": "2026-09-15", "high": 155.0, "low": 153.3,
+          "range": 1.69, "n_bars": 288}
+    c4 = FakeClient()
+    c4.open_positions = [{"id": f"P{i}", "qty": "0.10", "symbol": s, "open": True}
+                         for i, s in enumerate(["XAUUSD", "USDJPY", "NAS100"])]
+    b4 = _make_bot(client=c4)
+    b4._place_day_orders("NAS100", lv, 5000.0)
+    check("X-J-N entry refused while 3 are open",
+          b4.client.placed == [], str(b4.client.placed))
+    check("the cap-blocked pair is stood down for the day",
+          b4._day_setup_skipped.get("NAS100") is not None,
+          str(b4._day_setup_skipped))
+
+    b5 = _make_bot(client=c4)
+    b5.orb_levels["XAUUSD"] = {"day": "d", "high": 10.0, "low": 9.0,
+                               "range": 1.0}
+    res = b5._place_orb_orders("XAUUSD", b5.orb_levels["XAUUSD"], 5000.0)
+    check("ORB placement returns 'open_cap' while 3 are open",
+          res == "open_cap", str(res))
+    check("no ORB orders placed", b5.client.placed == [], str(b5.client.placed))
+
+    c5 = FakeClient()
+    b6 = _make_bot(client=c5)
+    b6.orb_levels["XAUUSD"] = {"day": "d", "high": 10.0, "low": 9.0,
+                               "range": 1.0}
+    res6 = b6._place_orb_orders("XAUUSD", b6.orb_levels["XAUUSD"], 5000.0)
+    check("with a free book the ORB setup still places",
+          res6 == "placed", str(res6))
+
+    _saved = bot.MAX_OPEN_TRADES
+    bot.MAX_OPEN_TRADES = 0
+    try:
+        b7 = _make_bot(client=c4)
+        check("MAX_OPEN_TRADES=0 disables the cap",
+              b7._open_trade_cap_ok("XAUUSD", "xjn", 5000.0) is True)
+    finally:
+        bot.MAX_OPEN_TRADES = _saved
 
 
 def test_day_setup_cap_env_override():
-    print("\nMask31 Winner 2% setups/day cap env override (0 disables):")
+    print("\n§152 caps env override (0 disables):")
     src_txt = inspect.getsource(bot)
     check("env-tunable DAY_SETUP_CAP",
-          'os.environ.get("DAY_SETUP_CAP", "2")' in src_txt)
+          'os.environ.get("DAY_SETUP_CAP", "5")' in src_txt)
     check("cap disabled via DAY_SETUP_CAP=0 skips the check in code",
           "if DAY_SETUP_CAP <= 0:" in inspect.getsource(bot.XJNBot._day_setup_cap_ok))
-    check("the old concurrent cap constant is gone", "MAX_OPEN_TRADES" not in src_txt)
+    check("the §118 concurrent cap is RESTORED, env-tunable at 3",
+          'os.environ.get("MAX_OPEN_TRADES", "3")' in src_txt)
+    check("the concurrent cap disables via MAX_OPEN_TRADES=0",
+          "if MAX_OPEN_TRADES <= 0:" in
+          inspect.getsource(bot.XJNBot._open_trade_cap_ok))
 
 
 # ===========================================================================
@@ -2917,6 +3029,8 @@ def run_all():
     test_reconcile()
     test_defenses()
     test_day_setup_cap()
+    test_day_setup_cap_all_slots()
+    test_open_trade_cap()
     test_day_setup_cap_env_override()
     test_cli()
     test_sizing_guard_25pct()
