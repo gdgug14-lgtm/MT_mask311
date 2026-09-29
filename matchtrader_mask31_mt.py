@@ -3102,6 +3102,30 @@ class XJNBot:
                 f"TP1 slice at step {_q_step} — skipping entry (fail-closed)")
             self.tg.send(f"⚠️ {pair}: X-J-N entry skipped — 25% TP1 slice "
                          f"unrepresentable at {lots} lots")
+            # 2026-09-29: this guard is DETERMINISTIC for the day whenever even
+            # the risk-on band cannot fit the leg (lots depend only on the stop
+            # distance and the balance band, and the risk table is capped at
+            # 1.0x). Without latching, the 300 s `_repair_missing_day_orders`
+            # pass retried XAUUSD all day and spammed the log/Telegram with an
+            # "X-J-N entry skipped" + "Day-setup repair after restart" loop
+            # (live 2026-09-29: ~360 messages and ~540 broker calls a day for a
+            # decision that was final at the rollover). Every OTHER stand-down
+            # reason in this file already latches `_day_setup_skipped` (slot
+            # disabled, skip-2, no prior-day levels, open position, twins, day
+            # cap) — this was the one case left out. Stand the pair down when NO
+            # band could ever represent it; leave it UNLATCHED when a recovering
+            # balance could, so the repair pass can still pick the leg up.
+            _lots_best = compute_lot_size(
+                pair, stop_dist, max(balance, CHALLENGE_INITIAL_BALANCE))
+            _slice_best = math.floor(
+                _lots_best * TP1_CLOSE_FRAC / _q_step + 1e-9) * _q_step
+            if (_slice_best < MIN_VOLUME.get(pair, 0.01) - 1e-9
+                    or _lots_best - _slice_best
+                    < MIN_VOLUME.get(pair, 0.01) - 1e-9):
+                self._day_setup_skipped[pair] = self._broker_day()
+                self.log.warning(
+                    f"[{pair}] 25%-TP1 guard: {_lots_best} lots is the most ANY "
+                    f"band can size — stood down for the day (no retry)")
             return
         # ONE fill per side per day (the backtest's MAX_TRADES_PER_DAY=1). A
         # side whose level has already been traded through since the broker-day

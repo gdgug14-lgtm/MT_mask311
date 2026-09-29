@@ -1497,6 +1497,54 @@ def test_sizing_guard_25pct():
     check("tiny position: tp1 marked so no re-attempt later",
           b2.trades["XAUUSD"].get("tp1_closed") is True)
 
+    # ── 2026-09-29: a guard skip must stand the pair DOWN when no band can
+    # ever size the leg. Without the latch, `_repair_missing_day_orders`
+    # retries every 300 s for the rest of the day and loops the log/Telegram
+    # with "X-J-N entry skipped" + "Day-setup repair after restart" (the live
+    # XAUUSD loop: ~360 messages and ~540 broker calls/day). Every other
+    # stand-down reason already latches; this was the one case left out.
+    # Thresholds are derived from the bot's own constants so this survives a
+    # RISK_PCT change.
+    pv = bot.PIP_VALUE_PER_LOT["XAUUSD"]
+    floor_lots = bot.MIN_VOLUME["XAUUSD"] / bot.TP1_CLOSE_FRAC   # 0.04
+
+    def range_limit(band):
+        """Prior-day range whose stop sizes EXACTLY `floor_lots` at `band`."""
+        risk_d = bot.CHALLENGE_INITIAL_BALANCE * bot.RISK_PCT * band
+        pips = risk_d / (floor_lots * pv)
+        return pips * bot.PIP_SIZE["XAUUSD"] / bot.STOP_FRAC
+
+    balance = 4984.35            # ratio 0.9969 -> the 0.75x band
+    # (a) fits at the 1.0x band but NOT at the current 0.75x band: skip, and do
+    #     NOT latch — the leg becomes placeable if the balance recovers.
+    r_mid = 0.5 * (range_limit(0.75) + range_limit(1.0))
+    c3 = FakeClient()
+    b3 = _make_bot(client=c3)
+    b3._place_day_orders("XAUUSD", {"day": "d", "high": r_mid, "low": 0.0,
+                                    "range": r_mid, "n_bars": 288}, balance)
+    check("band-recoverable skip places nothing (fail-closed)",
+          c3.placed == [], str(c3.placed))
+    check("band-recoverable skip is NOT latched (a recovery can still fit it)",
+          b3._day_setup_skipped.get("XAUUSD") is None,
+          str(b3._day_setup_skipped))
+    # (b) too wide for ANY band: skip AND stand the pair down for the day.
+    r_wide = 1.25 * range_limit(1.0)
+    c4 = FakeClient()
+    b4 = _make_bot(client=c4)
+    b4._place_day_orders("XAUUSD", {"day": "d", "high": r_wide, "low": 0.0,
+                                    "range": r_wide, "n_bars": 288}, balance)
+    check("unsplittable at every band places nothing", c4.placed == [],
+          str(c4.placed))
+    check("unsplittable at every band is stood down for the day",
+          b4._day_setup_skipped.get("XAUUSD") == b4._broker_day(),
+          str(b4._day_setup_skipped))
+    b4.day_levels_computed = b4._broker_day()
+    b4.levels["XAUUSD"] = {"day": "d", "high": r_wide, "low": 0.0,
+                           "range": r_wide, "n_bars": 288}
+    b4._repair_next_at["XAUUSD"] = 0.0
+    check("a latched pair is never repaired (no log/Telegram loop)",
+          b4._repair_missing_day_orders(balance) is False)
+
 
 def test_orb_xjn_slot_coexistence_and_bool_cancel():
     print("\nORB/X-J-N slot coexistence and bool cancel contract:")
