@@ -4,10 +4,11 @@ Mask31 Winner 2% — live Match-Trader bot (FundingPips 2-Step Pro evaluation)
 ═══════════════════════════════════════════════════════════════════════════════
 Platform   : Match-Trader (FundingPips) via mt_adapter.MTAdapter
 Instruments: XAUUSD + USDJPY + NAS100 (X-J-N) + XAUUSD + USDJPY (ORB)
-Strategy   : **Mask31 winner-A book** (2026-09-27), RE-CONFIGURED 2026-09-29 —
-             the plain Mask31 winner-A book. The "Winner 2%" label refers to
-             the 2026-09-27 fit; the 2026-09-29 re-config changed THREE knobs
-             only (risk 1.25%/leg, all 5 slots eligible, concurrent cap 3).
+Strategy   : **★ FB WINNER STRATEGY** (ported 2026-10-08, §179/§180) — the
+             Mask31 winner-A book re-validated and re-sized. THREE knobs changed
+             for this port (risk 1.0%/leg, DAY_SETUP_CAP 2, display name); the
+             §179/§180 train sweep is what selected them. Prior history: the
+             2026-09-29 re-config ran 1.25%/leg with all 5 slots eligible.
 
              [X-J-N slot — NEW 25%-TP1 exit structure]
                BUY STOP  at prior day's high / SELL STOP at prior day's low
@@ -20,19 +21,24 @@ Strategy   : **Mask31 winner-A book** (2026-09-27), RE-CONFIGURED 2026-09-29 —
                the range locks (~02:00 UTC), max ORB_MAX_TRADES fills/day
                stop = 1.0 × range, single TP at +2R, stop-first exits,
                EOD flatten, 16:30-ET cutoff (same as X-J-N).
-               ORB risk = ORB_RISK_MULT × the 1.25% X-J-N risk per trade.
-               (This file: ORB_RISK_MULT = 0.25)
+               ORB risk = ORB_RISK_MULT × the FB Winner 1.0% X-J-N risk per
+               trade. (This file: ORB_RISK_MULT = 0.25 → 0.25% per ORB trade)
 
-             Day cap : at most DAY_SETUP_CAP = 5 SETUPS per broker day, in the
+             Day cap : at most DAY_SETUP_CAP = 2 SETUPS per broker day, in the
                funding engine's admission order (XAUUSD/USDJPY/NAS100 X-J-N,
-               then ORB XAUUSD, ORB USDJPY) — i.e. EVERY slot may trade
-               (2026-09-29; the cap was 2 of 5 until then).
+               then ORB XAUUSD, ORB USDJPY) — the ★ FB Winner validated cap
+               (§179/§180, 2026-10-08), which is exactly
+               `nyrange_fp.count_cap_filter(base, 2)`. Was 5 of 5 (§152) and
+               2 of 5 before that.
              Trade cap: at most MAX_OPEN_TRADES = 3 positions OPEN at once,
                across BOTH books (the §118 cap, restored 2026-09-29 at 3;
                §134 had removed it). Evaluated when an entry is placed, from
                the BROKER's own open-position count, fail-closed.
-             Risk    : RISK_PCT = 1.25% of $5,000 per X-J-N leg (dynamic
-                       multiplier by balance: 0.25/0.50/0.75/1.00×).
+             Risk    : RISK_PCT = 1.0% of $5,000 per X-J-N leg (dynamic
+                       multiplier by balance: 0.25/0.50/0.75/1.00×). ★ FB Winner
+                       — the only size whose OOS pass rate is INSENSITIVE to the
+                       daily-DD lock's fill (70% ideal / gap-honest / +$25 slip);
+                       ≥1.5% collapses under slippage (2% → 33%). §179/§180.
              No ATR gate (removed 2026-09-27 — it is HARMFUL on the pass-window
              metric this strategy is selected on: RESULTS.md §§130/131/132).
 FP rules   : Step1 +6% ($300) | Step2 +6% ($300) | static floor 6% ($4,700)
@@ -40,12 +46,13 @@ FP rules   : Step1 +6% ($300) | Step2 +6% ($300) | static floor 6% ($4,700)
              closed, >= 2 per step | Day boundary: server date (UTC+3)
              Daily-DD lock: at −3% day P&L + 0.5% ($25) buffer, close ALL + stop
 
-Backtest   : the §146 "all slots + concurrency 3" book: ties the 2-setup cap on
-             OOS 60-day windows (9P/1F = 90.0% ideal fill) but is WORSE under
-             §132's honest-fill stress (TRAIN 63.6% → 27.3% at $0 lock slip) and
-             holds 4-5 legs on 11.6% of days; at 1.25%/leg the guarded run is
-             90.0% OOS with the study's worst TRAIN stress floor (9.1%).
-             Full accounting: RESULTS.md §§131-133, §146, §147.1.
+Backtest   : ★ FB Winner (§179/§180, 2026-10-08) — 1.0%/leg + 2/day cap + live
+             guards ON. ~55–70% of independent non-overlapping 60-day FundingPips
+             windows pass (OOS 60–80%); 70% under ideal, gap-honest AND +$25/event
+             lock slippage alike. Dominant uncertainty is the daily-DD lock FILL
+             (20–35 points). Margin guard fires 0× on OOS at these sizes.
+             Superseded §146 "all slots + conc 3" @1.25%: 90% OOS ideal but
+             63.6% → 27.3% under §132 honest-fill stress. RESULTS.md §§179/180.
 
 Usage:
   python3 matchtrader_mask31_mt.py --test   # OFFLINE unit tests (NO broker/orders)
@@ -57,7 +64,7 @@ Platform: Match-Trader (FundingPips) via mt_adapter.MTAdapter — the TradeLocke
 client was swapped for the adapter; the bot body is byte-equivalent.
 Credentials: baked mt_credentials.DEFAULTS (env MATCHTRADER_* still wins).
 Env vars:
-  DAY_SETUP_CAP     = 5 (0 disables the setups/day cap)
+  DAY_SETUP_CAP     = 2 (FB Winner; 0 disables the setups/day cap)
   MAX_OPEN_TRADES   = 3 (0 disables the concurrent-open-position cap)
   MAX_COMMITTED_RISK_USD (unused by default; the setups/day cap governs)
   BOT_STATE_DIR     = state directory (Railway volume)
@@ -254,7 +261,15 @@ MARGIN_BUDGET_FRAC = 0.75
 
 # ── Strategy parameters (LOCKED from the backtest — see X-J-N.md) ─────────
 CHALLENGE_INITIAL_BALANCE = ACCOUNT_SIZE
-RISK_PCT            = 0.0125           # 1.25% of configured account size
+RISK_PCT            = 0.010            # ★ FB WINNER STRATEGY = 1.0% per leg (§179/§180,
+                                       #   2026-10-08 train-selected). 1.0% keeps the worst day
+                                       #   (2 legs x 1% = 2%) under FundingPips' 3% daily limit,
+                                       #   and is the only size whose OOS pass rate is INSITIVE to
+                                       #   the daily-DD lock's fill: 7P/0F/3T = 70% under ideal,
+                                       #   gap-honest AND +$25/event slippage. At >=1.5% the same
+                                       #   windows collapse under slippage (2% -> 33%).
+                                       #   The paragraph BELOW is the pre-FB-Winner history and is
+                                       #   SUPERSEDED (it describes the 1.25% era):
                                        # ── 2026-09-29 re-config (user, §152): risk back to
                                        # 1.25%/leg, all 5 slots eligible, §118 concurrent
                                        # cap restored at 3. §132: flat 1.25% is the
@@ -284,7 +299,7 @@ DAILY_CAP_DOLLARS   = 0.0              # DISABLED — the daily-DD lock handles 
 # pairs where it is strong (XAU, USDJPY) as a SECOND slot per pair. NAS100 is
 # deliberately excluded — §67/§69-70 showed the ORB has no edge on NAS and
 # only adds fail tail. ORB legs are sized at ORB_RISK_MULT × the X-J-N risk.
-ORB_RISK_MULT     = 0.25              # 0.25× of the 1.25% X-J-N risk per ORB trade
+ORB_RISK_MULT     = 0.25              # 0.25× of the FB Winner 1.0% X-J-N risk per ORB trade
 ORB_BARS          = 24                # opening range = first 24 M5 bars of the UTC day (00:00→01:55)
 ORB_START_MIN     = 0                 # range starts at 00:00 UTC
 ORB_STOP_FRAC     = 1.0               # ORB stop = 1.0 × opening-range width (sf1.0)
@@ -307,18 +322,23 @@ def risk_multiplier(balance: float) -> float:
     return 1.00                          # capped: no 1.25x / 1.5x risk-on bands
 
 
-# ── The setups-per-day cap (ALL slots eligible since 2026-09-29) ────────────
+# ── The setups-per-day cap (★ FB Winner: DAY_SETUP_CAP = 2 since 2026-10-08) ──
 # The book admits at most DAY_SETUP_CAP SETUPS per day, in the funding
 # engine's own admission order (`nyrange_fp.ORDER`): X-J-N XAUUSD, X-J-N
 # USDJPY, X-J-N NAS100, then ORB XAUUSD, ORB USDJPY. A "setup" is one
-# (pair, slot) bracket — whole setups are admitted or dropped. At 5 EVERY slot
-# is eligible (2026-09-29: was 2 of 5). Set DAY_SETUP_CAP=0 to disable.
+# (pair, slot) bracket — whole setups are admitted or dropped. History: 2 of 5
+# until 2026-09-29, 5 of 5 (§152) until 2026-10-08, and back to 2 for the
+# ★ FB Winner port. Set DAY_SETUP_CAP=0 to disable.
 # How many positions may be OPEN AT ONCE is bounded separately, by
 # MAX_OPEN_TRADES below — the two knobs are deliberately independent.
 # The admission order is the bot's own iteration order — COMBO_PAIRS
 # (XAUUSD, USDJPY, NAS100) at the X-J-N rollover, then ORB_PAIRS (XAUUSD,
 # USDJPY) once the opening range locks — which IS `nyrange_fp.ORDER`.
-DAY_SETUP_CAP = int(os.environ.get("DAY_SETUP_CAP", "5"))
+# ★ FB WINNER STRATEGY (§179/§180, 2026-10-08): the validated book admits at most
+# 2 SETUPS per broker day in this admission order — `nyrange_fp.count_cap_filter(base, 2)`
+# reproduces the backtest bit-for-bit, which is what the validated 70% OOS rests on.
+# Default changed 5 -> 2 for the FB Winner port (override with DAY_SETUP_CAP).
+DAY_SETUP_CAP = int(os.environ.get("DAY_SETUP_CAP", "2"))
 
 # ── §118 concurrent-open-trade cap — RESTORED 2026-09-29 at 3 ───────────────
 # §134 removed this in favour of the setups/day cap above. With all five slots
@@ -369,7 +389,12 @@ MAX_SPREAD_PIPS      = {               # kill a signal if spread is out of contr
     "NAS100": 4.0,                     #   ≈ 8 index points at MT's $20/pip/lot
 }
 
-BOT_NAME = "MASK31-ORB025-XJN25"
+BOT_NAME = "FB Winner Strategy"
+# ★ STATE_TAG: the PERSISTED state file name is keyed off a STABLE tag, not the
+# display name, so renaming the strategy to "FB Winner Strategy" can never orphan
+# phase / valid-day / loss-streak / skip-2 state. A silent state loss would let a
+# fresh boot re-enter a trade already taken (failure catalog #5).
+STATE_TAG = "MASK31-ORB025-XJN25"
 # Persisting state/logs to a Railway-mounted volume lets phase/valid-day state
 # survive container restarts. Resolution order, so the documented "mount a
 # volume at /data" deploy also works when BOT_STATE_DIR is forgotten — a lost
@@ -1353,7 +1378,7 @@ def compute_lot_size(symbol: str, stop_dist: float, balance: float) -> float:
 
 def compute_orb_lot_size(symbol: str, stop_dist: float, balance: float) -> float:
     """ORB sizing: the X-J-N constant-notional formula scaled by ORB_RISK_MULT
-    (0.5×/0.25× of the 1.25% risk — the de-risked ORB leg of Mask31)."""
+    (0.25× of the FB Winner 1.0% risk — the de-risked ORB leg; §179/§180)."""
     risk_d = CHALLENGE_INITIAL_BALANCE * RISK_PCT * risk_multiplier(balance) \
         * ORB_RISK_MULT
     stop_pips = stop_dist / PIP_SIZE[symbol]
@@ -1709,7 +1734,7 @@ class XJNBot:
     # ── Persistence ──
     @property
     def _state_file(self) -> Path:
-        return STATE_DIR / f"state_{BOT_NAME}_{_state_account_key()}.json"
+        return STATE_DIR / f"state_{STATE_TAG}_{_state_account_key()}.json"
 
     def _save_state(self):
         payload = {
@@ -4632,7 +4657,7 @@ class XJNBot:
 # ===========================================================================
 
 def print_stats():
-    sf = STATE_DIR / f"state_{BOT_NAME}_{_state_account_key()}.json"
+    sf = STATE_DIR / f"state_{STATE_TAG}_{_state_account_key()}.json"
     if not sf.exists():
         print("No state file found.")
         return
@@ -4658,7 +4683,7 @@ def print_stats():
 
 
 def reset_state():
-    sf = STATE_DIR / f"state_{BOT_NAME}_{_state_account_key()}.json"
+    sf = STATE_DIR / f"state_{STATE_TAG}_{_state_account_key()}.json"
     if sf.exists():
         import shutil as _shutil
         bak = sf.with_suffix(".json.bak")
@@ -4675,7 +4700,7 @@ def record_payout():
     Run this OFFLINE (stop the bot first) after a payout lands; it increments
     the payout counter and clears the valid-day count for the new cycle.
     """
-    sf = STATE_DIR / f"state_{BOT_NAME}_{_state_account_key()}.json"
+    sf = STATE_DIR / f"state_{STATE_TAG}_{_state_account_key()}.json"
     if not sf.exists():
         print("No state file found.")
         return

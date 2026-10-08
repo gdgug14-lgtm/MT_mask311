@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""mt_preflight.py — §119 live preflight for the Mask31 MT port.
+"""mt_preflight.py — §119 live preflight for the ★ FB Winner Strategy MT port
+(3× X-J-N + 2 ORB @0.25×, RISK_PCT 1.0%, DAY_SETUP_CAP 2; §179/§180).
 
 READ-ONLY + (explicitly user-approved) one tiny probe trade. Verifies, in order:
   1. auth + account selection (balance/equity readable)

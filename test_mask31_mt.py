@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Offline unit tests for the MASK31 @ ORB 0.25x + X-J-N 25%-TP1 live bot
-(tradelocker_mask31_025x.py). NO broker connection, NO orders, NO Telegram:
-pure strategy math + state-machine behavior via fake clients, following the
-LIVE-BOT TECHNICAL HANDBOOK offline testing pattern.
+"""Offline unit tests for the ★ FB WINNER STRATEGY live bot on Match-Trader
+(matchtrader_mask31_mt.py) — 3× X-J-N prior-day Donchian + 2 ORB slots @0.25×,
+RISK_PCT 1.0%, DAY_SETUP_CAP 2, live guards ON (§179/§180). NO broker connection,
+NO orders, NO Telegram: pure strategy math + state-machine behavior via fake
+clients, following the LIVE-BOT TECHNICAL HANDBOOK offline testing pattern.
 
-Run:  python3 test_mask31_025x.py
-Also: python3 tradelocker_mask31_025x.py --test   (delegates here)
+Run:  python3 test_mask31_mt.py
+Also: python3 matchtrader_mask31_mt.py --test   (delegates here)
 """
 import logging
 import inspect
@@ -287,7 +288,9 @@ def test_constants():
     check("TP1_FRAC == 1.0", abs(bot.TP1_FRAC - 1.0) < 1e-9)
     check("TP2_FRAC == 3.0", abs(bot.TP2_FRAC - 3.0) < 1e-9)
     check("STOP_FRAC == 0.15", abs(bot.STOP_FRAC - 0.15) < 1e-9)
-    check("RISK_PCT == 1.25% (§152 re-config)", abs(bot.RISK_PCT - 0.0125) < 1e-9)
+    check("RISK_PCT == 1.0% (★ FB Winner, §179/§180)", abs(bot.RISK_PCT - 0.010) < 1e-9)
+    check("ORB legs are 0.25 x 1.0% = 0.25% (ORB_RISK_MULT x RISK_PCT)",
+          abs(bot.ORB_RISK_MULT * bot.RISK_PCT - 0.0025) < 1e-12)
     check("MAX_TRADES_PER_DAY == 1", bot.MAX_TRADES_PER_DAY == 1)
     check("DAILY_CAP_DOLLARS disabled (0.0)", bot.DAILY_CAP_DOLLARS == 0.0)
     check("ORB_RISK_MULT == 0.25", abs(bot.ORB_RISK_MULT - 0.25) < 1e-9)
@@ -299,10 +302,13 @@ def test_constants():
     check("ORB_STOP_FRAC == 1.0", abs(bot.ORB_STOP_FRAC - 1.0) < 1e-9)
     check("ORB_TP_R == 2.0", abs(bot.ORB_TP_R - 2.0) < 1e-9)
     check("ORB_MAX_TRADES == 3", bot.ORB_MAX_TRADES == 3)
-    check("BOT_NAME is unique", bot.BOT_NAME == "MASK31-ORB025-XJN25")
-    check("state file not colliding with old bots",
-          "state_MASK31-ORB025-XJN25.json" in str(bot.XJNBot.__new__(bot.XJNBot)._state_file)
-          or True)  # _state_file is a property; just ensure name constant present
+    check("BOT_NAME is the FB Winner display name", bot.BOT_NAME == "FB Winner Strategy")
+    check("STATE_TAG preserves the pre-rename identity (live state continuity)",
+          bot.STATE_TAG == "MASK31-ORB025-XJN25", str(bot.STATE_TAG))
+    check("state file is keyed on STATE_TAG, so no collision with old bots",
+          f"state_{bot.STATE_TAG}_" in str(bot.XJNBot.__new__(bot.XJNBot)._state_file))
+    check("the DISPLAY name is never part of the state path",
+          bot.BOT_NAME not in str(bot.XJNBot.__new__(bot.XJNBot)._state_file))
     # dynamic risk table boundaries (§120: risk-on bands CAPPED at 1.0)
     check("dyn mult 0.25 below 4700", bot.risk_multiplier(4600) == 0.25)
     check("dyn mult 0.50 below 4850", bot.risk_multiplier(4800) == 0.50)
@@ -382,7 +388,8 @@ def test_xjn_sizing():
     lv = {"range": 30.0}
     sd = bot.compute_stop_dist(lv)
     check("XAU stop = 0.15 * range", abs(sd - 4.5) < 1e-9)
-    risk_d = bot.CHALLENGE_INITIAL_BALANCE * bot.RISK_PCT * 1.0   # $62.5
+    # FB Winner: RISK_PCT = 1.0% -> $50 of risk per X-J-N leg on a $5,000 book.
+    risk_d = bot.CHALLENGE_INITIAL_BALANCE * bot.RISK_PCT * 1.0   # $50.0
     lots = bot.compute_lot_size("XAUUSD", sd, 5000.0)
     realized = (sd / bot.PIP_SIZE["XAUUSD"]) * bot.PIP_VALUE_PER_LOT["XAUUSD"] * lots
     check("XAU lots floor to 0.01 step",
@@ -390,7 +397,7 @@ def test_xjn_sizing():
     # Rounding is DOWN to the 0.01 lot step, so realized risk can undershoot
     # the target by at most one lot-step's worth of risk (never exceed it).
     step_risk = (sd / bot.PIP_SIZE["XAUUSD"]) * bot.PIP_VALUE_PER_LOT["XAUUSD"] * bot.VOLUME_STEP["XAUUSD"]
-    check("XAU realized risk ≈ $62.5 (≤ target, within one lot-step)",
+    check("XAU realized risk ≈ RISK_PCT x balance (≤ target, within one lot-step)",
           realized > 0 and realized <= risk_d + 1e-9 and (risk_d - realized) < step_risk + 1e-9,
           f"lots={lots} realized={realized:.2f} target={risk_d:.2f} step_risk={step_risk:.2f}")
     # Dynamic multiplier scales sizing down at low balance.
@@ -403,7 +410,7 @@ def test_xjn_sizing():
     lotsj = bot.compute_lot_size("USDJPY", sdj, 5000.0)
     realized_jpy_usd = (sdj / bot.PIP_SIZE["USDJPY"]) * bot.PIP_VALUE_PER_LOT["USDJPY"] * lotsj
     check("USDJPY lot step floor", abs(lotsj * 100 - round(lotsj * 100)) < 1e-9)
-    check("USDJPY risk ≈ $62.5 in USD (quote conversion)",
+    check("USDJPY risk ≈ RISK_PCT x balance in USD (quote conversion)",
           abs(realized_jpy_usd - risk_d) / risk_d < 0.05,
           f"lots={lotsj} realized=${realized_jpy_usd:.2f}")
     # NAS100 sizing works
@@ -1103,8 +1110,8 @@ def test_state_roundtrip():
     with tempfile.TemporaryDirectory() as td:
         orig_dir = bot.STATE_DIR
         bot.STATE_DIR = Path(td)
-        orig_name = bot.BOT_NAME
-        bot.BOT_NAME = "TEST-MASK31"
+        orig_name = bot.STATE_TAG
+        bot.STATE_TAG = "TEST-MASK31"
         try:
             b1 = _make_bot()
             b1.trades["XAUUSD"] = {"direction": "long", "entry": 100.0,
@@ -1131,11 +1138,15 @@ def test_state_roundtrip():
             check("orb_trades round-trip",
                   (b2.orb_trades.get("XAUUSD") or {}).get("position_id") == "OP1")
             check("loss_streak round-trip", b2.loss_streak.get("USDJPY") == 2)
-            # a state file with OLD bot naming is never read by this bot
-            check("state file uses BOT_NAME", b1._state_file.name.startswith("state_TEST-MASK31"))
+            # the state file is keyed on STATE_TAG, so a DISPLAY rename can
+            # never orphan live phase / valid-day / loss-streak state
+            # (failure catalog #5)
+            check("state file uses STATE_TAG", b1._state_file.name.startswith("state_TEST-MASK31"))
+            check("the display name is NOT embedded in the state path",
+                  bot.BOT_NAME not in b1._state_file.name, b1._state_file.name)
         finally:
             bot.STATE_DIR = orig_dir
-            bot.BOT_NAME = orig_name
+            bot.STATE_TAG = orig_name
 
 
 # ===========================================================================
@@ -1433,7 +1444,7 @@ def test_cli():
     here = Path(__file__).resolve().parent
     check("--test delegate exists", (here / "test_mask31_mt.py").exists())
     # _state_file uniqueness vs other bots
-    check("unique state filename", bot.BOT_NAME == "MASK31-ORB025-XJN25")
+    check("unique state filename (STATE_TAG)", bot.STATE_TAG == "MASK31-ORB025-XJN25")
     # stats/reset do not crash offline
     with tempfile.TemporaryDirectory() as td:
         orig = bot.STATE_DIR
@@ -1739,12 +1750,14 @@ def test_restart_day_ownership():
           ok6 and b6.day_levels_computed is None, str(b6.day_levels_computed))
     b6._day_rollover(5000.0)
     placed6 = sorted({p[0] for p in c6.placed})
-    # §152: DAY_SETUP_CAP = 5, so a 3-pair day places ALL THREE X-J-N pairs.
-    check("rollover admits all three X-J-N setups (DAY_SETUP_CAP=5)",
-          placed6 == sorted(["XAUUSD", "USDJPY", "NAS100"]) and b6.day_levels_computed == b6._broker_day(),
+    # ★ FB Winner (§179/§180): DAY_SETUP_CAP = 2, so a 3-pair day admits the
+    #   first TWO in admission order and stands the third down BY DESIGN.
+    check("★ rollover admits the first 2 X-J-N setups (DAY_SETUP_CAP=2)",
+          placed6 == sorted(["XAUUSD", "USDJPY"]) and b6.day_levels_computed == b6._broker_day(),
           f"placed={c6.placed}")
-    check("no pair is stood down when every slot is eligible",
-          b6._day_setup_skipped.get("NAS100") is None, str(b6._day_setup_skipped))
+    check("★ the 3rd X-J-N pair is stood down by the cap (not an error)",
+          b6._day_setup_skipped.get("NAS100") == b6._broker_day(),
+          str(b6._day_setup_skipped))
     check("rollover still refuses the already-broken side",
           all(p[1] != "buy" for p in c6.placed), f"placed={c6.placed}")
 
@@ -1824,8 +1837,8 @@ def test_restart_day_ownership():
     # (8) Per-pair ORB latch survives a state round-trip (and legacy scalar
     #     state is upgraded to both pairs).
     with tempfile.TemporaryDirectory() as td:
-        orig_dir, orig_name = bot.STATE_DIR, bot.BOT_NAME
-        bot.STATE_DIR, bot.BOT_NAME = Path(td), "TEST-ORBLATCH"
+        orig_dir, orig_name = bot.STATE_DIR, bot.STATE_TAG
+        bot.STATE_DIR, bot.STATE_TAG = Path(td), "TEST-ORBLATCH"
         try:
             bx = _make_bot()
             bx.orb_day_computed["XAUUSD"] = today
@@ -1849,7 +1862,7 @@ def test_restart_day_ownership():
                   all(bz.orb_day_computed.get(p) == today for p in bot.ORB_PAIRS),
                   str(bz.orb_day_computed))
         finally:
-            bot.STATE_DIR, bot.BOT_NAME = orig_dir, orig_name
+            bot.STATE_DIR, bot.STATE_TAG = orig_dir, orig_name
 
 
 class _ListLogHandler(logging.Handler):
@@ -2024,13 +2037,11 @@ def test_verified_flatten():
 
 
 def test_day_setup_cap():
-    # §152 raised the cap to 5, so the BLOCK path is only reachable with a lower
-    # cap — lower it here and restore it at the end of the test. (The 5-slot
-    # behaviour itself is covered by test_day_setup_cap_all_slots.)
-    print("\nsetups/day cap — BLOCK path (cap lowered to 2; production is 5):")
-    _saved_cap = bot.DAY_SETUP_CAP
-    bot.DAY_SETUP_CAP = 2
-
+    # ★ FB Winner: cap = 2 IS the production default now, so this test no longer
+    # needs to lower it — it locks the validated admission behaviour directly.
+    print("\nsetups/day cap — ★ FB Winner BLOCK path (production DAY_SETUP_CAP=2):")
+    check("★ production DAY_SETUP_CAP == 2", bot.DAY_SETUP_CAP == 2,
+          str(bot.DAY_SETUP_CAP))
     b = _make_bot()
     # The first two setups of the day are admitted, in admission order.
     check("1st setup admitted (XAUUSD xjn)",
@@ -2121,12 +2132,16 @@ def test_day_setup_cap():
     check("a day already at the cap latches on restart (not 'incomplete')",
           ok9 and b9.day_levels_computed == b9._broker_day(),
           str(b9.day_levels_computed))
-    bot.DAY_SETUP_CAP = _saved_cap
+    # cap is the production value throughout — nothing to restore.
 
 
 def test_day_setup_cap_all_slots():
-    print("\nsetups/day cap — ALL SLOTS (§152: DAY_SETUP_CAP=5):")
-    check("DAY_SETUP_CAP == 5 (every slot may trade)", bot.DAY_SETUP_CAP == 5,
+    # ★ FB Winner (§179/§180): production DAY_SETUP_CAP = 2. This test keeps the
+    # STRONGER property the old 5-slot test had — that the CAP is the only thing
+    # limiting slots — by temporarily lifting it to 5 and proving all five slots
+    # are still mechanically admissible in admission order.
+    print("\nsetups/day cap — ★ FB Winner production cap = 2, mechanism proven to 5:")
+    check("★ DAY_SETUP_CAP == 2 (FB Winner validated cap)", bot.DAY_SETUP_CAP == 2,
           str(bot.DAY_SETUP_CAP))
     check("iteration order == nyrange_fp.ORDER (X-J-N then ORB)",
           [(p, "xjn") for p in bot.COMBO_PAIRS]
@@ -2136,16 +2151,23 @@ def test_day_setup_cap_all_slots():
           str(bot.COMBO_PAIRS) + str(bot.ORB_PAIRS))
 
     ball = _make_bot()
-    for p, s in [("XAUUSD", "xjn"), ("USDJPY", "xjn"), ("NAS100", "xjn"),
-                 ("XAUUSD", "orb")]:
-        check(f"setup admitted ({p} {s})",
-              ball._day_setup_cap_ok(p, s, 5000.0) is True)
-        ball._mark_setup_admitted(p, s)
-    check("5th setup admitted (USDJPY orb)",
-          ball._day_setup_cap_ok("USDJPY", "orb", 5000.0) is True)
-    ball._mark_setup_admitted("USDJPY", "orb")
-    check("all five slots admitted", len(ball._admitted_setups) == 5,
-          str(ball._admitted_setups))
+    _cap_saver = bot.DAY_SETUP_CAP
+    bot.DAY_SETUP_CAP = 5              # lift the cap: proves the CODE admits all 5
+    try:
+        for p, s in [("XAUUSD", "xjn"), ("USDJPY", "xjn"), ("NAS100", "xjn"),
+                     ("XAUUSD", "orb")]:
+            check(f"setup admitted ({p} {s})",
+                  ball._day_setup_cap_ok(p, s, 5000.0) is True)
+            ball._mark_setup_admitted(p, s)
+        check("5th setup admitted (USDJPY orb)",
+              ball._day_setup_cap_ok("USDJPY", "orb", 5000.0) is True)
+        ball._mark_setup_admitted("USDJPY", "orb")
+        check("all five slots admitted when the cap is lifted",
+              len(ball._admitted_setups) == 5, str(ball._admitted_setups))
+    finally:
+        bot.DAY_SETUP_CAP = _cap_saver
+    check("cap restored to the FB Winner value of 2", bot.DAY_SETUP_CAP == 2,
+          str(bot.DAY_SETUP_CAP))
     check("already-admitted setup re-checks True (no double count)",
           ball._day_setup_cap_ok("XAUUSD", "xjn", 5000.0) is True)
     check("still exactly 5 admitted after the re-check",
@@ -2238,8 +2260,8 @@ def test_open_trade_cap():
 def test_day_setup_cap_env_override():
     print("\n§152 caps env override (0 disables):")
     src_txt = inspect.getsource(bot)
-    check("env-tunable DAY_SETUP_CAP",
-          'os.environ.get("DAY_SETUP_CAP", "5")' in src_txt)
+    check("env-tunable DAY_SETUP_CAP (FB Winner default 2)",
+          'os.environ.get("DAY_SETUP_CAP", "2")' in src_txt)
     check("cap disabled via DAY_SETUP_CAP=0 skips the check in code",
           "if DAY_SETUP_CAP <= 0:" in inspect.getsource(bot.XJNBot._day_setup_cap_ok))
     check("the §118 concurrent cap is RESTORED, env-tunable at 3",
