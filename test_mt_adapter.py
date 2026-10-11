@@ -5,6 +5,7 @@ Verifies the adapter reproduces the TL client's row shapes and semantics the
 bot body depends on, using a stubbed MatchTraderClient."""
 import sys
 import logging
+from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, ".")
 logging.basicConfig(level=logging.CRITICAL)
@@ -51,6 +52,9 @@ class StubMT:
         return [dict(o) for o in self.orders]
 
     def closed_positions(self, dt_from, dt_to):
+        # Record the requested window so tests can prove the adapter honours
+        # the caller's from_ms/to_ms instead of a hard-coded 24 h.
+        self.closed_window = (dt_from, dt_to)
         return [dict(c) for c in self.closed]
 
     def create_pending_order(self, symbol, side, volume, price, order_type="STOP",
@@ -443,6 +447,74 @@ def test_edit_uses_located_position_id():
           ok and a._mt.closes[-1][0] == "pos1", str(a._mt.closes))
 
 
+def test_closed_position_history_keys():
+    """§182: the adapter's CLOSE rows must use the keys Match-Trader actually
+    sends (closePrice / time / netProfit / profit / closeReason).
+
+    Reading `close_price`/`close_time` (names the broker never sends) left the
+    row without a fill price, without a numeric timestamp and without any
+    realised P&L, which killed valid-day recovery and broker-side SL/TP
+    classification on every boot."""
+    print("adapter: closed-position history uses the broker's real field names:")
+    iso = "2026-10-05T12:34:56.789Z"
+    expected_ms = int(round(datetime(2026, 10, 5, 12, 34, 56, 789000,
+                                     tzinfo=timezone.utc).timestamp() * 1000))
+    a = mk()
+    a._mt.closed = [{
+        "id": "cp1", "symbol": "XAUUSD", "side": "buy", "volume": "0.05",
+        "closePrice": "2418.75", "time": iso,
+        "netProfit": "-12.50", "profit": "-12.40",
+        "closeReason": "CLOSE_REASON_STOP_LOSS",
+    }]
+    h = a.get_orders_history(limit=10) or []
+    row = next((r for r in h if str(r.get("id")) == "cp1"), None)
+    check("CLOSE row present, status Filled, positionId set",
+          row is not None and row.get("status") == "Filled"
+          and row.get("positionId") == "cp1", str(h))
+    check("fill price comes from the broker's closePrice",
+          row is not None and row.get("price") == 2418.75,
+          str(row))
+    check("createdDate is normalised to epoch MILLISECONDS (int, not ISO)",
+          row is not None and isinstance(row.get("createdDate"), int)
+          and row["createdDate"] > 10_000_000_000, str(row))
+    check("the ISO `time` string resolves to the exact instant",
+          row is not None and row.get("createdDate") == expected_ms,
+          f"got {row.get('createdDate') if row else None} want {expected_ms}")
+    # The bot's recovery only parses NUMBERS, so the day must resolve.
+    import matchtrader_mask31_mt as bot
+    day = bot.GoatRiskGuard._history_day(row.get("createdDate")) if row else None
+    check("_history_day resolves the normalised stamp to a date",
+          day is not None and str(day) == "2026-10-05", str(day))
+    check("netProfit is carried (valid-day recovery now has a P&L field)",
+          row is not None and row.get("netProfit") == -12.5, str(row))
+    check("profit is carried", row is not None and row.get("profit") == -12.4,
+          str(row))
+    check("closeReason is carried",
+          row is not None and row.get("closeReason") == "CLOSE_REASON_STOP_LOSS",
+          str(row))
+    check("close side is the opposite of the open side (long -> sell)",
+          row is not None and row.get("side") == "sell", str(row))
+    # _epoch_ms normalisation: numeric epochs and junk.
+    check("_epoch_ms: epoch seconds -> ms, junk -> None",
+          A._epoch_ms(1791232496) == 1791232496000
+          and A._epoch_ms("1791232496") == 1791232496000
+          and A._epoch_ms("not-a-time") is None and A._epoch_ms(None) is None,
+          str((A._epoch_ms(1791232496), A._epoch_ms("not-a-time"))))
+    # Window: the boot recovery asks for HISTORY_LOOKBACK_DAYS (120 d).
+    from_ms = int((datetime.now(timezone.utc) - timedelta(days=120)).timestamp() * 1000)
+    a.get_orders_history(limit=1000, from_ms=from_ms)
+    t_from, t_to = a._mt.closed_window
+    check("caller's from_ms window is honoured (120 d, not a hard-coded 24 h)",
+          abs((datetime.now(timezone.utc) - t_from).days - 120) <= 1
+          and t_to <= datetime.now(timezone.utc) + timedelta(seconds=5),
+          str((t_from, t_to)))
+    a.get_orders_history(limit=10)
+    t_from2, _ = a._mt.closed_window
+    check("no from_ms given -> the original 24 h default is unchanged",
+          abs((datetime.now(timezone.utc) - t_from2).total_seconds() - 86400) < 120,
+          str(t_from2))
+
+
 def main():
     test_account_state()
     test_position_rows()
@@ -458,6 +530,7 @@ def main():
     test_fill_detection_alias()
     test_edit_uses_located_position_id()
     test_fail_closed()
+    test_closed_position_history_keys()
     print(f"\n{'=' * 50}\n{PASS} passed, {FAIL} failed")
     return 0 if FAIL == 0 else 1
 

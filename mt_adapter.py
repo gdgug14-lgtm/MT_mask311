@@ -70,6 +70,41 @@ def _f(v: Any) -> Optional[float]:
         return None
 
 
+def _epoch_ms(v: Any) -> Optional[int]:
+    """Normalise any broker timestamp to epoch MILLISECONDS (int), else None.
+
+    Match-Trader's `closed-positions` rows carry `time` / `timeIso` as an
+    ISO-8601 string ("2026-10-05T12:34:56.789Z"), while other endpoints send
+    numeric epoch seconds or milliseconds. The bot's `_history_day()` only
+    parses NUMBERS, so handing it the raw ISO string made the day come back
+    `None` and valid-day recovery silently dropped every row.
+    """
+    if v is None or isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        fv = float(v)
+        if not math.isfinite(fv):
+            return None
+        return int(round(fv if abs(fv) > 10_000_000_000 else fv * 1000.0))
+    s = str(v).strip()
+    if not s:
+        return None
+    try:
+        fv = float(s)
+        if math.isfinite(fv):
+            return int(round(fv if abs(fv) > 10_000_000_000 else fv * 1000.0))
+    except ValueError:
+        pass
+    try:
+        iso = (s[:-1] + "+00:00") if s[-1:] in ("Z", "z") else s
+        dt = datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return int(round(dt.timestamp() * 1000.0))
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
 class MTAdapter:
     """TradeLockerClient surface over MatchTraderClient (1:1 bot port shim)."""
 
@@ -477,14 +512,42 @@ class MTAdapter:
             if str(o.get("id") or "") in filled_oids:
                 continue
             rows.append(o)
-        # 3) closed positions (last 24h) -> rows for close-reason classification
+        # 3) closed positions -> CLOSE rows (fill price + realised P&L).
+        #    NOTE the broker's REAL keys: `closePrice`, `time`/`timeIso`,
+        #    `netProfit`, `profit`, `closeReason`. An earlier version read
+        #    `close_price`/`close_time` (Match-Trader never sends those) and
+        #    carried no P&L, which killed BOTH consumers of this section:
+        #    recover_from_realized_history (valid-day recovery) and
+        #    _classify_external_close (broker-side SL/TP win/loss -> skip-2).
+        #    Measured live: history rows 0 -> 43 for a 120-day window.
         try:
             now = datetime.now(timezone.utc)
-            closed = self._mt.closed_positions(now - timedelta(hours=24), now) or []
+            # Honour the caller's window (the boot recovery asks for 120 days).
+            # Only closed positions are date-bounded, so from_ms/to_ms apply
+            # here; with no window given we keep the original 24 h default.
+            if from_ms is not None:
+                t_from = datetime.fromtimestamp(float(from_ms) / 1000.0,
+                                                tz=timezone.utc)
+            else:
+                t_from = now - timedelta(hours=24)
+            if to_ms is not None:
+                t_to = datetime.fromtimestamp(float(to_ms) / 1000.0,
+                                              tz=timezone.utc)
+            else:
+                t_to = now
+            closed = self._mt.closed_positions(t_from, t_to) or []
             for c in closed:
                 csym = c.get("symbol")
                 cside = _norm_side(c.get("side"))
-                cpx = _f(c.get("close_price"))
+                cpx = _f(c.get("closePrice"))
+                if cpx is None:
+                    cpx = _f(c.get("close_price"))       # tolerate old shape
+                stamp = c.get("time")
+                if stamp in (None, ""):
+                    stamp = c.get("timeIso")
+                if stamp in (None, ""):
+                    stamp = c.get("closeTime") or c.get("close_time")
+                created = _epoch_ms(stamp)
                 rows.append({
                     "id": str(c.get("id") or ""),
                     "symbol": csym, "alias": None,
@@ -493,8 +556,11 @@ class MTAdapter:
                     "status": "Filled",
                     "positionId": str(c.get("id") or ""),
                     "price": cpx, "avgPrice": cpx,
-                    "qty": _f(c.get("volume")),
-                    "createdDate": c.get("close_time"),
+                    "qty": _f(c.get("volume")) or _f(c.get("qty")),
+                    "createdDate": created,             # epoch MILLISECONDS
+                    "netProfit": _f(c.get("netProfit")),
+                    "profit": _f(c.get("profit")),
+                    "closeReason": c.get("closeReason"),
                 })
         except Exception as e:
             self._log("warning", f"MT closed_positions: {e}")
