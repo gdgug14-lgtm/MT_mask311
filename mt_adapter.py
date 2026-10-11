@@ -42,13 +42,13 @@ ACCOUNT_LEVERAGE = float(os.environ.get("MATCHTRADER_ACCOUNT_LEVERAGE", "100"))
 # TL bot module-level tables these defaults mirror (the bot overwrites them
 # from get_instrument_spec at startup, like it does on TradeLocker).
 DEFAULT_PIP_SIZE = {"XAUUSD": 0.1, "USDJPY": 0.01, "NAS100": 1.0,
-                    "NDX100": 1.0, "XAGUSD": 0.01}
+                    "NDX100": 1.0, "XAGUSD": 0.01, "BTCUSD": 1.0}
 DEFAULT_PIP_VALUE = {"XAUUSD": 10.0, "USDJPY": 6.4, "NAS100": 10.0,
-                     "NDX100": 10.0, "XAGUSD": 10.0}
+                     "NDX100": 10.0, "XAGUSD": 10.0, "BTCUSD": 1.0}
 DEFAULT_PRICE_DECIMALS = {"XAUUSD": 2, "USDJPY": 3, "NAS100": 2,
-                          "NDX100": 2, "XAGUSD": 3}
+                          "NDX100": 2, "XAGUSD": 3, "BTCUSD": 2}
 MT_ALIASES = {"NAS100": ["NDX100", "NAS100"], "XAUUSD": ["XAUUSD", "GOLD"],
-              "USDJPY": ["USDJPY"]}
+              "USDJPY": ["USDJPY"], "BTCUSD": ["BTCUSD"]}
 
 SIDE_MAP = {"buy": "buy", "sell": "sell", "long": "buy", "short": "sell"}
 

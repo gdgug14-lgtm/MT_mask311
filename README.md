@@ -17,6 +17,19 @@ Same strategy, same rules, same guards — different platform API.
 live guards ON, admitted **at most 2 setups per broker day** in the admission
 order `XAUUSD-xjn, USDJPY-xjn, NAS100-xjn, XAUUSD-orb, USDJPY-orb` — which is
 exactly `nyrange_fp.count_cap_filter(base, 2)`, the filter the backtest used.
+
+**§186 (2026-10-11): BTCUSD added as a 4th X-J-N slot, ahead of ORB.** Full leg
+size (1.0×, same as the other X-J-N legs), admission order now
+`XAUUSD-xjn, USDJPY-xjn, NAS100-xjn, BTCUSD-xjn, XAUUSD-orb, USDJPY-orb`.
+Stand it down with `ENABLE_XJN_BTCUSD=false`. This is the §185-tested shape on
+the §179/§180 grid: BTC appended *last* under cap 2 is structurally inert (24
+legs in 2 years, no window changes); BTC placed *ahead of ORB* displaces ORB
+and lifts TRAIN under the +$25-slip stress 27.3% → 45.5% with OOS unchanged at
+70% and no cell worse (RESULTS.md §§185/186). Live MT contract (probed
+read-only 2026-10-11): multiplier 1, leverage 0.02 (1:2) ⇒ margin/lot =
+price/2 (~$41.5k at $83k), volumeMin/step 0.01. The 1:2 margin wall is real at
+this account size — the aggregate guard refuses BTC legs that do not fit the
+75% budget (~0.09 lots max), which §185 modelled and still came out ahead.
 Risk is **1.0%/leg**, chosen by train sweep: it is the only size whose OOS pass
 rate is INSENSITIVE to the daily-DD lock's fill assumption (**70%** under ideal,
 gap-honest **and** +$25/event slippage). At ≥1.5% the same windows collapse
@@ -44,8 +57,9 @@ taking Mask31 from 70.0% → 40.0% of OOS 60-day windows, RESULTS.md
 are 0.25 × 1.0% = 0.25% per trade).
 
 **The two caps are independent and both apply.** `DAY_SETUP_CAP` is a
-setups-per-**day** budget in `nyrange_fp.ORDER` (XAUUSD/USDJPY/NAS100 X-J-N,
-then ORB XAUUSD, ORB USDJPY); at 2 only the first two slots are eligible.
+setups-per-**day** budget in the bot's own admission order (XAUUSD/USDJPY/
+NAS100/BTCUSD X-J-N, then ORB XAUUSD, ORB USDJPY); at 2 only the first two
+slots are eligible.
 `MAX_OPEN_TRADES` —
 the §118 cap §134 had removed, restored here at 3 — bounds how many positions may
 be **open at once**, across BOTH books: a setup is not placed while 3 are already

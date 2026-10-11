@@ -60,7 +60,9 @@ def main(no_trade: bool) -> int:
 
     print("== 2. instruments ==")
     specs = {}
-    for sym in ("XAUUSD", "USDJPY", "NAS100"):
+    # §186: BTCUSD is the 4th X-J-N slot — its live spec must resolve too
+    # (pipValuePerLot $1.00, mult 1, broker symbol BTCUSD, 1:2 leverage).
+    for sym in ("XAUUSD", "USDJPY", "NAS100", "BTCUSD"):
         spec = a.get_instrument_spec(sym)
         check(f"{sym} spec", spec is not None)
         if spec:

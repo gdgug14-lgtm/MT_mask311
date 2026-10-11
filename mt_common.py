@@ -77,7 +77,12 @@ PIP_SIZE: Dict[str, float] = {"XAUUSD": 0.1, "USDJPY": 0.01, "NAS100": 1.0}
 PIP_VALUE_PER_LOT: Dict[str, float] = {"XAUUSD": 10.0, "USDJPY": 6.3, "NAS100": 10.0}
 QUOTE_CCY: Dict[str, str] = {"XAUUSD": "USD", "USDJPY": "JPY", "NAS100": "USD"}
 PRICE_DECIMALS: Dict[str, int] = {"XAUUSD": 2, "USDJPY": 3, "NAS100": 2}
-MAX_SPREAD_PIPS: Dict[str, float] = {"XAUUSD": 12.0, "USDJPY": 4.0, "NAS100": 8.0}
+MAX_SPREAD_PIPS: Dict[str, float] = {"XAUUSD": 12.0, "USDJPY": 4.0, "NAS100": 8.0,
+                                     # §186: BTC measured live spread 2.00 price
+                                     # units = 20 pips at pip 1.0; cap 20x that
+                                     # (same convention as the bot-file copy).
+                                     # Not yet ENFORCED anywhere (§182.4).
+                                     "BTCUSD": 40.0}
 MARGIN_BUDGET_FRAC = 0.75
 
 # Match-Trader volume convention — MEASURED LIVE 2026-09-19 (FundingPips,

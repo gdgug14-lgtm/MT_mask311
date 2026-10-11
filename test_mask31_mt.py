@@ -10,6 +10,7 @@ Also: python3 matchtrader_mask31_mt.py --test   (delegates here)
 """
 import logging
 import inspect
+import math
 import os
 import sys
 import json
@@ -738,8 +739,8 @@ def test_account_identity_safety():
 
 def test_multi_account_slot_configuration():
     print("\nmulti-account sizing and slot toggles:")
-    check("all five strategy-slot flags exist",
-          set(bot.XJN_SLOT_ENABLED) == {"XAUUSD", "USDJPY", "NAS100"}
+    check("all six strategy-slot flags exist (§186: +BTCUSD X-J-N)",
+          set(bot.XJN_SLOT_ENABLED) == {"XAUUSD", "USDJPY", "NAS100", "BTCUSD"}
           and set(bot.ORB_SLOT_ENABLED) == {"XAUUSD", "USDJPY"})
     try:
         bot.slot_enabled("unknown", "XAUUSD")
@@ -2138,41 +2139,49 @@ def test_day_setup_cap():
 def test_day_setup_cap_all_slots():
     # ★ FB Winner (§179/§180): production DAY_SETUP_CAP = 2. This test keeps the
     # STRONGER property the old 5-slot test had — that the CAP is the only thing
-    # limiting slots — by temporarily lifting it to 5 and proving all five slots
+    # limiting slots — by temporarily lifting it and proving all six slots
     # are still mechanically admissible in admission order.
-    print("\nsetups/day cap — ★ FB Winner production cap = 2, mechanism proven to 5:")
+    print("\nsetups/day cap — ★ FB Winner production cap = 2, mechanism proven to 6:")
     check("★ DAY_SETUP_CAP == 2 (FB Winner validated cap)", bot.DAY_SETUP_CAP == 2,
           str(bot.DAY_SETUP_CAP))
-    check("iteration order == nyrange_fp.ORDER (X-J-N then ORB)",
+    # §186: BTCUSD inserted AHEAD of ORB (the §185-tested placement). The first
+    # three keys still equal the validated book's own prefix.
+    check("iteration order = X-J-N (incl BTCUSD 4th) then ORB",
           [(p, "xjn") for p in bot.COMBO_PAIRS]
           + [(p, "orb") for p in bot.ORB_PAIRS]
           == [("XAUUSD", "xjn"), ("USDJPY", "xjn"), ("NAS100", "xjn"),
-              ("XAUUSD", "orb"), ("USDJPY", "orb")],
+              ("BTCUSD", "xjn"), ("XAUUSD", "orb"), ("USDJPY", "orb")],
           str(bot.COMBO_PAIRS) + str(bot.ORB_PAIRS))
+    check("validated §180 prefix intact (XAUUSD/USDJPY/NAS100 xjn first)",
+          bot.COMBO_PAIRS[:3] == ["XAUUSD", "USDJPY", "NAS100"],
+          str(bot.COMBO_PAIRS[:3]))
+    check("BTCUSD sits ahead of both ORB slots (§185 placement)",
+          bot.COMBO_PAIRS == ["XAUUSD", "USDJPY", "NAS100", "BTCUSD"],
+          str(bot.COMBO_PAIRS))
 
     ball = _make_bot()
     _cap_saver = bot.DAY_SETUP_CAP
-    bot.DAY_SETUP_CAP = 5              # lift the cap: proves the CODE admits all 5
+    bot.DAY_SETUP_CAP = 6              # lift the cap: proves the CODE admits all 6
     try:
         for p, s in [("XAUUSD", "xjn"), ("USDJPY", "xjn"), ("NAS100", "xjn"),
-                     ("XAUUSD", "orb")]:
+                     ("BTCUSD", "xjn"), ("XAUUSD", "orb")]:
             check(f"setup admitted ({p} {s})",
                   ball._day_setup_cap_ok(p, s, 5000.0) is True)
             ball._mark_setup_admitted(p, s)
-        check("5th setup admitted (USDJPY orb)",
+        check("6th setup admitted (USDJPY orb)",
               ball._day_setup_cap_ok("USDJPY", "orb", 5000.0) is True)
         ball._mark_setup_admitted("USDJPY", "orb")
-        check("all five slots admitted when the cap is lifted",
-              len(ball._admitted_setups) == 5, str(ball._admitted_setups))
+        check("all six slots admitted when the cap is lifted",
+              len(ball._admitted_setups) == 6, str(ball._admitted_setups))
     finally:
         bot.DAY_SETUP_CAP = _cap_saver
     check("cap restored to the FB Winner value of 2", bot.DAY_SETUP_CAP == 2,
           str(bot.DAY_SETUP_CAP))
     check("already-admitted setup re-checks True (no double count)",
           ball._day_setup_cap_ok("XAUUSD", "xjn", 5000.0) is True)
-    check("still exactly 5 admitted after the re-check",
-          len(ball._admitted_setups) == 5, str(ball._admitted_setups))
-    check("a spent 5/5 day budget reads as spent",
+    check("still exactly 6 admitted after the re-check",
+          len(ball._admitted_setups) == 6, str(ball._admitted_setups))
+    check("a spent 6/6 day budget reads as spent",
           ball._day_setup_budget_spent() is True)
 
 
@@ -3072,6 +3081,70 @@ def test_aggregate_margin_guard():
           b4._margin_ok("EURUSD", 1.0, bal) is True)
 
 
+def test_btc_slot():
+    print("\n§186 BTC slot (X-J-N on BTCUSD, 4th in admission order):")
+    check("BTCUSD in COMBO_PAIRS (management universe + cancel-all)",
+          "BTCUSD" in bot.COMBO_PAIRS, str(bot.COMBO_PAIRS))
+    check("BTCUSD NOT in ORB_PAIRS (ORB stays XAUUSD/USDJPY)",
+          "BTCUSD" not in bot.ORB_PAIRS, str(bot.ORB_PAIRS))
+    # Measured live contract, read-only probe 2026-10-11:
+    # multiplier 1, leverage 0.02 (1:2), volumeMin/step 0.01, margin/lot $41,519.78.
+    check("BTC pip size = 1.0 ($1 price unit)", bot.PIP_SIZE["BTCUSD"] == 1.0)
+    check("BTC pip value = $1.00/lot (multiplier 1, quote USD)",
+          bot.PIP_VALUE_PER_LOT["BTCUSD"] == 1.0)
+    check("BTC quote ccy = USD (no rate conversion)",
+          bot.QUOTE_CCY["BTCUSD"] == "USD")
+    check("BTC volume step/min = 0.01 (MEASURED)",
+          bot.VOLUME_STEP["BTCUSD"] == 0.01 and bot.MIN_VOLUME["BTCUSD"] == 0.01)
+    check("BTC price decimals = 2", bot.PRICE_DECIMALS["BTCUSD"] == 2)
+    # Sizing: constant-notional at 1.0% of $5,000 = $50 risk.
+    # stop = 0.15 × $4,000 range = $600 = 600 pips × $1/lot ⇒ 50/600 = 0.0833 → 0.08.
+    lv = {"range": 4000.0}
+    sd = bot.compute_stop_dist(lv)
+    check("BTC stop = 0.15 × range ($600)", abs(sd - 600.0) < 1e-9, str(sd))
+    lots = bot.compute_lot_size("BTCUSD", sd, 5000.0)
+    risk_d = bot.CHALLENGE_INITIAL_BALANCE * bot.RISK_PCT   # $50
+    realized = (sd / bot.PIP_SIZE["BTCUSD"]) * bot.PIP_VALUE_PER_LOT["BTCUSD"] * lots
+    check("BTC lots floor to the 0.01 step and never exceed the target",
+          abs(lots * 100 - round(lots * 100)) < 1e-9
+          and realized <= risk_d + 1e-9,
+          f"lots={lots} realized={realized:.2f} target={risk_d:.2f}")
+    check("BTC realized risk within one step of the target",
+          (risk_d - realized) <= (sd / bot.PIP_SIZE["BTCUSD"])
+          * bot.PIP_VALUE_PER_LOT["BTCUSD"] * bot.VOLUME_STEP["BTCUSD"] + 1e-9)
+    # The 25%-TP1 representability guard: lots must be ≥ 0.04 on a 0.01 step.
+    _q = math.floor(lots * bot.TP1_CLOSE_FRAC / 0.01 + 1e-9) * 0.01
+    check("BTC leg at this size CAN represent the 25% TP1 slice",
+          _q >= 0.01 - 1e-9 and lots - _q >= 0.01 - 1e-9,
+          f"lots={lots} slice={_q}")
+    # The 1:2 margin wall, measured: $41,519.78/lot at $83k.
+    margin_measured = 41519.78
+    budget = max(5000.0, bot.CHALLENGE_INITIAL_BALANCE) * bot.MARGIN_BUDGET_FRAC
+    check("BTC sized leg fits the 75% margin budget at a $5k book",
+          lots * margin_measured <= budget,
+          f"{lots} × ${margin_measured:,.0f} = ${lots*margin_measured:,.0f} "
+          f"vs budget ${budget:,.0f}")
+    check("the budget, not MAX_VOLUME, is the binding cap "
+          "(budget fits < 0.10 lots at the measured margin/lot)",
+          budget / margin_measured < bot.MAX_VOLUME["BTCUSD"])
+    # Slot enable flag: default ON, env can stand it down.
+    saved = bot.XJN_SLOT_ENABLED["BTCUSD"]
+    try:
+        check("BTC slot enabled by default", bot.slot_enabled("xjn", "BTCUSD") is True)
+        bot.XJN_SLOT_ENABLED["BTCUSD"] = False
+        check("ENABLE_XJN_BTCUSD=false stands the slot down",
+              bot.slot_enabled("xjn", "BTCUSD") is False)
+    finally:
+        bot.XJN_SLOT_ENABLED["BTCUSD"] = saved
+    # MAX_SPREAD_PIPS: BTC entry exists and the two repo copies AGREE (§182.4).
+    import mt_common as _mc
+    check("MAX_SPREAD_PIPS has BTC and both copies agree",
+          bot.MAX_SPREAD_PIPS.get("BTCUSD") is not None
+          and bot.MAX_SPREAD_PIPS["BTCUSD"] == _mc.MAX_SPREAD_PIPS.get("BTCUSD"),
+          f"bot={bot.MAX_SPREAD_PIPS.get('BTCUSD')} "
+          f"common={_mc.MAX_SPREAD_PIPS.get('BTCUSD')}")
+
+
 def run_all():
     test_constants()
     test_prior_day_levels()
@@ -3089,6 +3162,7 @@ def run_all():
     test_account_identity_safety()
     test_auth_edge_resilience()
     test_multi_account_slot_configuration()
+    test_btc_slot()
     test_reversal_and_holiday_guards()
     test_closed_session_standdown()
     test_funded_goat_guard_and_payouts()

@@ -3,7 +3,7 @@
 Mask31 Winner 2% — live Match-Trader bot (FundingPips 2-Step Pro evaluation)
 ═══════════════════════════════════════════════════════════════════════════════
 Platform   : Match-Trader (FundingPips) via mt_adapter.MTAdapter
-Instruments: XAUUSD + USDJPY + NAS100 (X-J-N) + XAUUSD + USDJPY (ORB)
+Instruments: XAUUSD + USDJPY + NAS100 + BTCUSD (X-J-N) + XAUUSD + USDJPY (ORB)
 Strategy   : **★ FB WINNER STRATEGY** (ported 2026-10-08, §179/§180) — the
              Mask31 winner-A book re-validated and re-sized. THREE knobs changed
              for this port (risk 1.0%/leg, DAY_SETUP_CAP 2, display name); the
@@ -25,8 +25,8 @@ Strategy   : **★ FB WINNER STRATEGY** (ported 2026-10-08, §179/§180) — the
                trade. (This file: ORB_RISK_MULT = 0.25 → 0.25% per ORB trade)
 
              Day cap : at most DAY_SETUP_CAP = 2 SETUPS per broker day, in the
-               funding engine's admission order (XAUUSD/USDJPY/NAS100 X-J-N,
-               then ORB XAUUSD, ORB USDJPY) — the ★ FB Winner validated cap
+               funding engine's admission order (XAUUSD/USDJPY/NAS100/BTCUSD
+               X-J-N, then ORB XAUUSD, ORB USDJPY) — the ★ FB Winner validated cap
                (§179/§180, 2026-10-08), which is exactly
                `nyrange_fp.count_cap_filter(base, 2)`. Was 5 of 5 (§152) and
                2 of 5 before that.
@@ -66,6 +66,7 @@ Credentials: baked mt_credentials.DEFAULTS (env MATCHTRADER_* still wins).
 Env vars:
   DAY_SETUP_CAP     = 2 (FB Winner; 0 disables the setups/day cap)
   MAX_OPEN_TRADES   = 3 (0 disables the concurrent-open-position cap)
+  ENABLE_XJN_BTCUSD = false to stand the §186 BTC slot down (default: on)
   MAX_COMMITTED_RISK_USD (unused by default; the setups/day cap governs)
   BOT_STATE_DIR     = state directory (Railway volume)
   BOT_MOOD          = 1 (Phase 1 eval — the MT default) / 2 / 3
@@ -181,12 +182,25 @@ def _env_bool(name: str, default: bool = True) -> bool:
 # Keep every supported pair in the management universe. A disabled slot blocks
 # new entries only: any existing broker position/order remains reconciled and
 # receives its normal stop/TP/EOD safety management.
-COMBO_PAIRS = ["XAUUSD", "USDJPY", "NAS100"]
+# §186 (2026-10-11): BTCUSD added as the 4th X-J-N slot, AHEAD of the ORB
+# slots in the admission order — the §185 result on the §179/§180 grid: added
+# LAST, BTC is structurally inert under cap 2 (24 legs in 2 years, no window
+# changes); placed ahead of ORB it displaces ORB legs and lifts TRAIN under the
+# +$25-slip stress 27.3% -> 45.5% with OOS unchanged at 70% and no cell worse.
+# Full leg size (1.0x, same as the other X-J-N legs). Live MT contract probed
+# read-only 2026-10-11: multiplier 1, leverage 0.02 (1:2) => margin/lot =
+# price/2 (~$41,520/lot at $83k), volumeMin/step 0.01. The 1:2 margin wall is
+# REAL at this account size — the aggregate guard will refuse BTC legs whose
+# sized volume does not fit the 75% budget; §185 modelled exactly this (44
+# refusals) and the net window effect stayed positive. Disable the slot with
+# ENABLE_XJN_BTCUSD=false.
+COMBO_PAIRS = ["XAUUSD", "USDJPY", "NAS100", "BTCUSD"]
 ORB_PAIRS = ["XAUUSD", "USDJPY"]
 XJN_SLOT_ENABLED = {
     "XAUUSD": _env_bool("ENABLE_XJN_XAUUSD"),
     "USDJPY": _env_bool("ENABLE_XJN_USDJPY"),
     "NAS100": _env_bool("ENABLE_XJN_NAS100"),
+    "BTCUSD": _env_bool("ENABLE_XJN_BTCUSD"),
 }
 ORB_SLOT_ENABLED = {
     "XAUUSD": _env_bool("ENABLE_ORB_XAUUSD"),
@@ -207,6 +221,7 @@ PIP_SIZE: Dict[str, float] = {
     "XAUUSD": 0.1,      # gold quoted to 0.01, pip = 0.1
     "USDJPY": 0.01,
     "NAS100": 1.0,      # point = pip for the index CFD
+    "BTCUSD": 1.0,      # $1 price unit = 1 "pip" (multiplier 1 => $1/price-unit/lot)
 }
 # USD value of one pip per 1.0 lot — MEASURED from the live broker
 # (pip_value = pip_size × lotSize; lotSize from GET /trade/instruments/{id}):
@@ -219,39 +234,49 @@ PIP_VALUE_PER_LOT: Dict[str, float] = {
     "XAUUSD": 10.0,
     "USDJPY": 6.3,    # ~1000 JPY ÷ ~159 rate (overridden by get_instrument_spec)
     "NAS100": 10.0,
+    "BTCUSD": 1.0,    # multiplier 1, quote USD ⇒ $1 per $1 move per lot
 }
 # Quote currency per symbol: JPY-quoted pairs need ÷ rate to convert to USD.
 QUOTE_CCY: Dict[str, str] = {
     "XAUUSD": "USD",
     "USDJPY": "JPY",
     "NAS100": "USD",
+    "BTCUSD": "USD",
 }
 # Lot/volume limits — from the broker's instrument spec (GET /trade/instruments)
 LOT_SIZE: Dict[str, float] = {
     "XAUUSD": 100.0,
     "USDJPY": 100000.0,
     "NAS100": 10.0,
+    "BTCUSD": 1.0,     # multiplier 1: 1.0 volume = 1 BTC notional
 }
 # Price decimals used when rounding SL/TP in order payloads
 PRICE_DECIMALS: Dict[str, int] = {
     "XAUUSD": 2,
     "USDJPY": 3,
     "NAS100": 2,
+    "BTCUSD": 2,
 }
 VOLUME_STEP: Dict[str, float] = {
     "XAUUSD": 0.01,
     "USDJPY": 0.01,
     "NAS100": 0.01,
+    "BTCUSD": 0.01,    # MEASURED live 2026-10-11 (volumeStep 0.01)
 }
 MIN_VOLUME: Dict[str, float] = {
     "XAUUSD": 0.01,
     "USDJPY": 0.01,
     "NAS100": 0.01,
+    "BTCUSD": 0.01,    # MEASURED live 2026-10-11 (volumeMin 0.01)
 }
+# MAX_VOLUME is a sanity cap only — the binding constraint for BTC is the
+# aggregate margin guard: at 1:2 leverage (~$41.5k margin/lot at $83k) the
+# $3,750 budget fits ≈0.09 lots, far below any cap here.
 MAX_VOLUME: Dict[str, float] = {
     "XAUUSD": 50.0,
     "USDJPY": 50.0,
     "NAS100": 10.0,
+    "BTCUSD": 1.0,
 }
 # Margin budget guard: never let open-position margin exceed this fraction of
 # equity (measured: XAU/NAS run at 20:1 effective, USDJPY at 1,000:1 — the
@@ -324,16 +349,24 @@ def risk_multiplier(balance: float) -> float:
 
 # ── The setups-per-day cap (★ FB Winner: DAY_SETUP_CAP = 2 since 2026-10-08) ──
 # The book admits at most DAY_SETUP_CAP SETUPS per day, in the funding
-# engine's own admission order (`nyrange_fp.ORDER`): X-J-N XAUUSD, X-J-N
-# USDJPY, X-J-N NAS100, then ORB XAUUSD, ORB USDJPY. A "setup" is one
+# engine's own admission order: X-J-N XAUUSD, X-J-N USDJPY, X-J-N NAS100,
+# X-J-N BTCUSD (§186), then ORB XAUUSD, ORB USDJPY. A "setup" is one
 # (pair, slot) bracket — whole setups are admitted or dropped. History: 2 of 5
 # until 2026-09-29, 5 of 5 (§152) until 2026-10-08, and back to 2 for the
 # ★ FB Winner port. Set DAY_SETUP_CAP=0 to disable.
 # How many positions may be OPEN AT ONCE is bounded separately, by
 # MAX_OPEN_TRADES below — the two knobs are deliberately independent.
 # The admission order is the bot's own iteration order — COMBO_PAIRS
-# (XAUUSD, USDJPY, NAS100) at the X-J-N rollover, then ORB_PAIRS (XAUUSD,
-# USDJPY) once the opening range locks — which IS `nyrange_fp.ORDER`.
+# (XAUUSD, USDJPY, NAS100, BTCUSD) at the X-J-N rollover, then ORB_PAIRS
+# (XAUUSD, USDJPY) once the opening range locks.
+# ⚠️ §186 (2026-10-11): BTCUSD was inserted AHEAD of the ORB slots, so the
+# bot's order is now 6 keys and is NO LONGER byte-identical to
+# `nyrange_fp.ORDER` (the 5-key §180 grid). That is the §185-tested shape:
+# BTC appended LAST under cap 2 is structurally inert (24 legs in 2 years,
+# zero window changes); BTC ahead of ORB displaces ORB and lifts TRAIN under
+# +$25 slip 27.3% -> 45.5% with OOS unchanged at 70% and no cell worse
+# (RESULTS.md §§185/186). The first four X-J-N keys still match the validated
+# book's own prefix, so a day where an X-J-N setup fires is unchanged.
 # ★ FB WINNER STRATEGY (§179/§180, 2026-10-08): the validated book admits at most
 # 2 SETUPS per broker day in this admission order — `nyrange_fp.count_cap_filter(base, 2)`
 # reproduces the backtest bit-for-bit, which is what the validated 70% OOS rests on.
@@ -387,6 +420,13 @@ MAX_SPREAD_PIPS      = {               # kill a signal if spread is out of contr
     # The cap is a FRACTION-OF-1R guard, so it halves to keep the same dollar
     # meaning (8.0 TL pips × $10 = $80 ≈ 4.0 MT pips × $20).
     "NAS100": 4.0,                     #   ≈ 8 index points at MT's $20/pip/lot
+    # §186: BTC measured live spread 2.00 price units (2026-10-04/11 probes);
+    # cap at 20x the median in PRICE units = $40 = 40 pips at pip 1.0 — the
+    # SAME number as the mt_common.py copy (§182.4 flagged the copies
+    # disagreeing on NAS100; do not repeat that on BTC).
+    # NOTE (§182.4, still open): MAX_SPREAD_PIPS is not ENFORCED anywhere yet —
+    # this entry keeps the table complete for when the guard is wired.
+    "BTCUSD": 40.0,                    #   ≈ $40 (20x the measured 2.00 median)
 }
 
 BOT_NAME = "FB Winner Strategy"
