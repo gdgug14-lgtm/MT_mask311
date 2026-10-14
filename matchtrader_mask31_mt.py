@@ -371,7 +371,7 @@ def risk_multiplier(balance: float) -> float:
 # 2 SETUPS per broker day in this admission order — `nyrange_fp.count_cap_filter(base, 2)`
 # reproduces the backtest bit-for-bit, which is what the validated 70% OOS rests on.
 # Default changed 5 -> 2 for the FB Winner port (override with DAY_SETUP_CAP).
-DAY_SETUP_CAP = int(os.environ.get("DAY_SETUP_CAP", "2"))
+DAY_SETUP_CAP = int(os.environ.get("DAY_SETUP_CAP", "4"))
 
 # ── §118 concurrent-open-trade cap — RESTORED 2026-09-29 at 3 ───────────────
 # §134 removed this in favour of the setups/day cap above. With all five slots
@@ -385,7 +385,7 @@ DAY_SETUP_CAP = int(os.environ.get("DAY_SETUP_CAP", "2"))
 # It is evaluated when an entry is PLACED and the 21:00 rollover starts flat,
 # so in practice it binds on the ORB setup (~02:00), on a restart's repair
 # pass, and whenever the book is already carrying three legs.
-MAX_OPEN_TRADES = int(os.environ.get("MAX_OPEN_TRADES", "3"))
+MAX_OPEN_TRADES = int(os.environ.get("MAX_OPEN_TRADES", "4"))
 
 # ── GOAT challenge rules ──────────────────────────────────────────────────
 # §120 RE-FIT: FundingPips 2 Step Pro daily DD = 3% of the higher of the
